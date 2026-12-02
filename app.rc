@@ -1,0 +1,33 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "resource.h"
+
+IDR_PRETENDARD RCDATA "assets/Pretendard-Regular.ttf"
+IDI_CAPTURE ICON "assets/DevezCapture.ico"
+
+IDD_HOTKEYS DIALOGEX 0, 0, 216, 125
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+EXSTYLE WS_EX_TOPMOST
+CAPTION "캡처 단축키 설정"
+FONT 9, "Pretendard"
+BEGIN
+    LTEXT "입력 칸을 선택하고 새 단축키를 누르세요.", -1, 8, 8, 200, 10
+    LTEXT "전체 화면", -1, 8, 26, 64, 10
+    CONTROL "", IDC_HOTKEY_FIRST, "msctls_hotkey32", WS_TABSTOP, 74, 23, 134, 14
+    LTEXT "드래그 영역", -1, 8, 45, 64, 10
+    CONTROL "", IDC_HOTKEY_FIRST + 1, "msctls_hotkey32", WS_TABSTOP, 74, 42, 134, 14
+    LTEXT "클릭한 창", -1, 8, 64, 64, 10
+    CONTROL "", IDC_HOTKEY_FIRST + 2, "msctls_hotkey32", WS_TABSTOP, 74, 61, 134, 14
+    LTEXT "", IDC_HOTKEY_ERROR, 8, 80, 200, 20
+    DEFPUSHBUTTON "저장", IDOK, 102, 104, 50, 14
+    PUSHBUTTON "취소", IDCANCEL, 158, 104, 50, 14
+END
+
+IDD_HELP DIALOGEX 0, 0, 300, 230
+STYLE DS_SETFONT | DS_CENTER | DS_MODALFRAME | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Devez Capture 도움말"
+FONT 9, "Pretendard"
+BEGIN
+    EDITTEXT IDC_HELP_TEXT, 8, 8, 284, 193, ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY | WS_VSCROLL
+    DEFPUSHBUTTON "닫기", IDOK, 242, 208, 50, 14
+END

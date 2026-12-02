@@ -1,0 +1,10 @@
+cmake_minimum_required(VERSION 3.21)
+project(DevezCapture LANGUAGES CXX RC)
+
+add_executable(DevezCapture WIN32 main.cpp capture.cpp preview.cpp drag_outline.cpp hotkeys.cpp ui_graphics.cpp app.rc app.manifest)
+target_compile_features(DevezCapture PRIVATE cxx_std_20)
+target_compile_definitions(DevezCapture PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(DevezCapture PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>)
+set_property(TARGET DevezCapture PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+target_link_libraries(DevezCapture PRIVATE user32 gdi32 shell32 dwmapi d3d11 windowsapp delayimp advapi32 comctl32 gdiplus)
+target_link_options(DevezCapture PRIVATE /DELAYLOAD:d3d11.dll /DELAYLOAD:gdiplus.dll)
