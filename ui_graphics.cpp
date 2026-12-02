@@ -1,10 +1,15 @@
 #include "ui_graphics.h"
+#include "capture.h"
 #include "resource.h"
 
 #include <algorithm>
+#include <limits>
 #include <memory>
+#include <string>
 #include <objidl.h>
 #include <gdiplus.h>
+#include <shobjidl.h>
+#include <wrl/client.h>
 
 namespace {
 using namespace Gdiplus;
@@ -50,6 +55,66 @@ void ReleaseAppFont() {
 HFONT AppFont(int height) {
     return CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Pretendard");
+}
+
+bool WritePng(const ::Image& image, const wchar_t* path) {
+    const auto& header = image.info.bmiHeader;
+    if (!image.pixels || header.biWidth <= 0 || header.biWidth > std::numeric_limits<int>::max() / 4 ||
+        header.biHeight >= 0 || !StartGraphics()) return false;
+    constexpr CLSID pngEncoder{0x557cf406, 0x1a04, 0x11d3, {0x9a, 0x73, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e}};
+
+    const DWORD attributes = GetFileAttributesW(path);
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    GUID id{};
+    wchar_t suffix[40]{};
+    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, suffix, static_cast<int>(std::size(suffix)))) return false;
+    const std::wstring_view destination(path);
+    const auto slash = destination.find_last_of(L"\\/");
+    std::wstring temporary(destination.substr(0, slash == std::wstring_view::npos ? 0 : slash + 1));
+    temporary += L".DevezCapture-";
+    temporary += suffix;
+    temporary += L".tmp";
+
+    const HANDLE reservation = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (reservation == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(reservation);
+    Bitmap bitmap(header.biWidth, -header.biHeight, header.biWidth * 4, PixelFormat32bppRGB, static_cast<BYTE*>(image.pixels));
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (attributes != INVALID_FILE_ATTRIBUTES ? MOVEFILE_REPLACE_EXISTING : 0);
+    const bool saved = bitmap.Save(temporary.c_str(), &pngEncoder, nullptr) == Ok && MoveFileExW(temporary.c_str(), path, flags);
+    if (!saved) DeleteFileW(temporary.c_str());
+    return saved;
+}
+
+HRESULT SavePngAs(HWND owner, const ::Image& image) {
+    const HRESULT apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(apartment)) return apartment;
+    const HRESULT result = [&]() -> HRESULT {
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IFileSaveDialog> dialog;
+        HRESULT status = CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dialog.GetAddressOf()));
+        if (FAILED(status)) return status;
+        const COMDLG_FILTERSPEC png{L"PNG 이미지 (*.png)", L"*.png"};
+        FILEOPENDIALOGOPTIONS options{};
+        if (FAILED(status = dialog->GetOptions(&options)) ||
+            FAILED(status = dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_STRICTFILETYPES | FOS_OVERWRITEPROMPT)) ||
+            FAILED(status = dialog->SetFileTypes(1, &png)) ||
+            FAILED(status = dialog->SetDefaultExtension(L"png"))) return status;
+        SYSTEMTIME now{};
+        wchar_t filename[45]{};
+        GetLocalTime(&now);
+        swprintf_s(filename, L"DevezCapture-%04d%02d%02d-%02d%02d%02d.png", now.wYear, now.wMonth, now.wDay,
+                   now.wHour, now.wMinute, now.wSecond);
+        if (FAILED(status = dialog->SetFileName(filename)) || FAILED(status = dialog->Show(owner))) return status;
+        ComPtr<IShellItem> item;
+        if (FAILED(status = dialog->GetResult(&item))) return status;
+        PWSTR path{};
+        if (FAILED(status = item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return status;
+        const bool saved = WritePng(image, path);
+        CoTaskMemFree(path);
+        return saved ? S_OK : E_FAIL;
+    }();
+    CoUninitialize();
+    return result;
 }
 
 void DrawStamp(HDC dc, RECT bounds, std::wstring_view number) {

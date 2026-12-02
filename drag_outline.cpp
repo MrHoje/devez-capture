@@ -86,7 +86,10 @@ bool DragOutline::Move(HWND owner, RECT bounds, LONG thickness, DragGuide guide)
     }
 
     if (origin.x != position.x || origin.y != position.y) {
-        SetWindowPos(window, nullptr, position.x, position.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER);
+        if (!SetWindowPos(window, nullptr, position.x, position.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)) {
+            Clear();
+            return false;
+        }
         origin = position;
     }
     if (!SetWindowCutout(window, bounds, InnerBounds(bounds, thickness))) {

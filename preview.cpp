@@ -1,5 +1,6 @@
 #include "preview.h"
 #include "drag_outline.h"
+#include "geometry.h"
 #include "ui_graphics.h"
 #include "resource.h"
 
@@ -16,8 +17,10 @@
 HWND preview;
 
 namespace {
+using geometry::ToCanvas;
+using geometry::ToImage;
 constexpr wchar_t previewClass[] = L"DevezCapture.Preview";
-constexpr wchar_t previewTitle[] = L"Devez Capture · Ctrl+Z 실행 취소 · Ctrl+C 복사 후 닫기";
+constexpr wchar_t previewTitle[] = L"Devez Capture · Ctrl+Z 실행 취소 · Ctrl+C 복사 · Ctrl+S 저장";
 constexpr wchar_t editTitle[] = L"Devez Capture · 휠 글자 크기 · Enter 적용";
 constexpr wchar_t settingsKey[] = L"Software\\Devez Capture";
 constexpr DWORD previewStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
@@ -129,7 +132,7 @@ void HoverAtCursor() {
 }
 
 int UiScale(HWND window, int pixels) {
-    return MulDiv(pixels, GetDpiForWindow(window), 96);
+    return geometry::UiPixels(pixels, GetDpiForWindow(window));
 }
 
 RECT CaptionRect(HWND window) {
@@ -220,41 +223,11 @@ void RememberToolSize(Tool tool, int size) {
                     REG_DWORD, &value, sizeof(value));
 }
 
-constexpr RECT FitImage(SIZE image, SIZE limit) {
-    const double scale = std::min(double(limit.cx) / image.cx, double(limit.cy) / image.cy);
-    const LONG width = std::max(1L, static_cast<LONG>(image.cx * scale));
-    const LONG height = std::max(1L, static_cast<LONG>(image.cy * scale));
-    const LONG x = (limit.cx - width) / 2;
-    const LONG y = (limit.cy - height) / 2;
-    return {x, y, x + width, y + height};
-}
-
-static_assert([] {
-    const auto bounds = FitImage({100, 50}, {600, 500});
-    return bounds.left == 0 && bounds.top == 100 && bounds.right == 600 && bounds.bottom == 400;
-}());
-
 RECT Canvas(HWND window) {
     RECT client{};
     GetClientRect(window, &client);
     client.top = CaptionRect(window).bottom;
-    if (!latest || IsRectEmpty(&client)) return {};
-    auto canvas = FitImage(ImageSize(*latest), {client.right, client.bottom - client.top});
-    OffsetRect(&canvas, 0, client.top);
-    return canvas;
-}
-
-RECT ToCanvas(RECT bounds, RECT canvas, SIZE source) {
-    const auto width = canvas.right - canvas.left;
-    const auto height = canvas.bottom - canvas.top;
-    return {canvas.left + MulDiv(bounds.left, width, source.cx), canvas.top + MulDiv(bounds.top, height, source.cy),
-            canvas.left + MulDiv(bounds.right, width, source.cx), canvas.top + MulDiv(bounds.bottom, height, source.cy)};
-}
-
-POINT ToImage(POINT point, RECT canvas) {
-    const auto size = ImageSize(*latest);
-    return {MulDiv(std::clamp(point.x, canvas.left, canvas.right) - canvas.left, size.cx, canvas.right - canvas.left),
-            MulDiv(std::clamp(point.y, canvas.top, canvas.bottom) - canvas.top, size.cy, canvas.bottom - canvas.top)};
+    return latest ? geometry::FitImage(ImageSize(*latest), client) : RECT{};
 }
 
 int Scaled(int value, RECT canvas, SIZE source) {
@@ -308,25 +281,42 @@ void DrawAnnotation(HDC dc, const Annotation& note, RECT canvas, SIZE source) {
     }
 }
 
-bool CopyImage(HWND owner) {
-    const auto size = ImageSize(*latest);
-    const size_t bytes = static_cast<size_t>(size.cx) * size.cy * 4;
-    const Image* image = latest.get();
-    std::unique_ptr<Image> annotated;
-    if (!annotations.empty()) {
-        annotated = std::make_unique<Image>(size);
-        if (!annotated->bitmap) return false;
-        HDC dc = CreateCompatibleDC(nullptr);
-        if (!dc) return false;
-        std::memcpy(annotated->pixels, latest->pixels, bytes);
-        const auto original = SelectObject(dc, annotated->bitmap);
-        for (const auto& note : annotations) DrawAnnotation(dc, note, {0, 0, size.cx, size.cy}, size);
-        GdiFlush();
-        SelectObject(dc, original);
-        DeleteDC(dc);
-        image = annotated.get();
-    }
+std::wstring EditorText(HWND window);
 
+std::unique_ptr<Image> ComposePreview() {
+    const auto size = ImageSize(*latest);
+    auto image = std::make_unique<Image>(size);
+    if (!image->bitmap) return {};
+    std::memcpy(image->pixels, latest->pixels, static_cast<size_t>(size.cx) * size.cy * 4);
+    if (annotations.empty()) return image;
+
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return {};
+    const auto original = SelectObject(dc, image->bitmap);
+    if (!original) {
+        DeleteDC(dc);
+        return {};
+    }
+    const RECT bounds{0, 0, size.cx, size.cy};
+    for (size_t i = 0; i < annotations.size(); ++i) {
+        if (editor && i == static_cast<size_t>(selected)) {
+            auto pending = annotations[i];
+            pending.text = EditorText(editor);
+            DrawAnnotation(dc, pending, bounds, size);
+        } else DrawAnnotation(dc, annotations[i], bounds, size);
+    }
+    GdiFlush();
+    SelectObject(dc, original);
+    DeleteDC(dc);
+    return image;
+}
+
+bool CopyImage(HWND owner) {
+    const auto annotated = annotations.empty() ? nullptr : ComposePreview();
+    if (!annotations.empty() && !annotated) return false;
+    const auto* image = annotated ? annotated.get() : latest.get();
+    const auto size = ImageSize(*image);
+    const size_t bytes = static_cast<size_t>(size.cx) * size.cy * 4;
     const auto header = image->info.bmiHeader;
     HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, sizeof(header) + bytes);
     if (!data) return false;
@@ -518,10 +508,15 @@ LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         switch (wParam) {
         case 1:  SendMessageW(window, EM_SETSEL, 0, -1); return 0;
         case 3:  SendMessageW(window, WM_COPY, 0, 0); return 0;
+        case 19: return 0;
         case 22: SendMessageW(window, WM_PASTE, 0, 0); return 0;
         case 24: SendMessageW(window, WM_CUT, 0, 0); return 0;
         case 26: SendMessageW(window, EM_UNDO, 0, 0); return 0;
         }
+    }
+    if (message == WM_KEYDOWN && wParam == 'S' && GetKeyState(VK_CONTROL) < 0) {
+        if ((lParam & 0x40000000) == 0) PostMessageW(preview, previewSaveMessage, 0, 0);
+        return 0;
     }
     if (message == WM_KEYDOWN && !composing) {
         if ((wParam == VK_RETURN && GetKeyState(VK_SHIFT) >= 0) || wParam == VK_ESCAPE) {
@@ -674,25 +669,43 @@ void RememberBounds(HWND window) {
     RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, L"PreviewBounds", REG_BINARY, &bounds, sizeof(bounds));
 }
 
+RECT MonitorWorkArea(HMONITOR monitor) {
+    MONITORINFO info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info)) return info.rcWork;
+    RECT work{};
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) return work;
+    return {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+}
+
 RECT PreviewBounds(POINT anchor) {
     const bool saved = !IsRectEmpty(&savedBounds);
     const auto monitor = saved ? MonitorFromRect(&savedBounds, MONITOR_DEFAULTTONEAREST)
                                : MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
-    MONITORINFO info{};
-    info.cbSize = sizeof(info);
-    if (!GetMonitorInfoW(monitor, &info)) SystemParametersInfoW(SPI_GETWORKAREA, 0, &info.rcWork, 0);
-    const auto work = info.rcWork;
+    const auto work = MonitorWorkArea(monitor);
+    if (saved) return geometry::FitWorkArea(savedBounds, work);
     const LONG workWidth = work.right - work.left;
     const LONG workHeight = work.bottom - work.top;
-    const LONG width = saved ? static_cast<LONG>(std::min<long long>(workWidth, static_cast<long long>(savedBounds.right) - savedBounds.left))
-                             : workWidth * 4 / 5;
-    const LONG height = saved ? static_cast<LONG>(std::min<long long>(workHeight, static_cast<long long>(savedBounds.bottom) - savedBounds.top))
-                              : workHeight * 4 / 5;
-    const LONG left = saved ? std::clamp(savedBounds.left, work.left, work.right - width)
-                            : work.left + (workWidth - width) / 2;
-    const LONG top = saved ? std::clamp(savedBounds.top, work.top, work.bottom - height)
-                           : work.top + (workHeight - height) / 2;
+    const LONG width = workWidth * 4 / 5;
+    const LONG height = workHeight * 4 / 5;
+    const LONG left = work.left + (workWidth - width) / 2;
+    const LONG top = work.top + (workHeight - height) / 2;
     return {left, top, left + width, top + height};
+}
+
+void KeepPreviewReachable(HWND window) {
+    RECT bounds{};
+    if (IsIconic(window) || IsZoomed(window) || !GetWindowRect(window, &bounds)) return;
+    const RECT controls{std::max(bounds.left, bounds.right - 3 * UiScale(window, 40)), bounds.top,
+                        bounds.right, bounds.top + UiScale(window, 32)};
+    const auto work = MonitorWorkArea(MonitorFromRect(&controls, MONITOR_DEFAULTTONEAREST));
+    RECT visible{};
+    if (IntersectRect(&visible, &controls, &work) && EqualRect(&visible, &controls)) return;
+    const auto fitted = geometry::FitWorkArea(bounds, work);
+    if (!EqualRect(&bounds, &fitted)) {
+        SetWindowPos(window, nullptr, fitted.left, fitted.top, fitted.right - fitted.left, fitted.bottom - fitted.top,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
+    }
 }
 
 void UpdateDraft(POINT point, RECT canvas) {
@@ -760,7 +773,7 @@ void PositionAnnotationButtons() {
 void UpdateHover(POINT point) {
     if (!preview || draft.tool != Tool::None || adjustment.index >= 0) return;
     const auto canvas = Canvas(preview);
-    int index = PtInRect(&canvas, point) ? HitNote(ToImage(point, canvas)) : -1;
+    int index = PtInRect(&canvas, point) ? HitNote(geometry::ImagePixelAt(point, canvas, ImageSize(*latest))) : -1;
     if (editor && index == selected) index = -1;
     if (index == hovered || (hovered >= 0 && index < hovered && PtInRect(&hoverArea, point))) return;
     HideAnnotationButtons();
@@ -784,7 +797,7 @@ void BeginAdjustment(POINT point, bool resize) {
     const int index = CommitHoveredEdit();
     const auto canvas = Canvas(preview);
     if (index < 0 || IsRectEmpty(&canvas)) return;
-    adjustment = {index, resize, ToImage(point, canvas), annotations[index]};
+    adjustment = {index, resize, ToImage(point, canvas, ImageSize(*latest)), annotations[index]};
     HideAnnotationButtons();
     SetFocus(preview);
     SetCapture(preview);
@@ -793,10 +806,10 @@ void BeginAdjustment(POINT point, bool resize) {
 void UpdateAdjustment(POINT point) {
     const auto canvas = Canvas(preview);
     if (IsRectEmpty(&canvas)) return;
-    const auto position = ToImage(point, canvas);
+    const auto source = ImageSize(*latest);
+    const auto position = ToImage(point, canvas, source);
     const LONG dx = position.x - adjustment.start.x;
     const LONG dy = position.y - adjustment.start.y;
-    const auto source = ImageSize(*latest);
     const auto& before = annotations[adjustment.index];
     RECT bounds = before.bounds;
     int size = before.size;
@@ -887,6 +900,15 @@ void PaintBuffered(HDC dc, HWND window, RECT dirty) {
     }
 }
 
+void LayoutPreview(HWND window) {
+    PositionCaptionButtons(window);
+    if (adjustment.index >= 0) FinishAdjustment(false);
+    else draftGuide.Clear();
+    HideAnnotationButtons();
+    PositionEditor(true);
+    InvalidateRect(window, nullptr, FALSE);
+}
+
 LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
     case WM_CREATE:
@@ -901,7 +923,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             auto* client = wParam ? &reinterpret_cast<NCCALCSIZE_PARAMS*>(lParam)->rgrc[0] : reinterpret_cast<RECT*>(lParam);
             MONITORINFO monitor{};
             monitor.cbSize = sizeof(monitor);
-            if (GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
+            if (GetMonitorInfoW(MonitorFromRect(client, MONITOR_DEFAULTTONEAREST), &monitor)) {
                 IntersectRect(client, client, &monitor.rcWork);
             }
         }
@@ -1042,15 +1064,15 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             }
             const auto bounds = note.bounds;
             const auto source = ImageSize(*latest);
-            const auto anchor = ToImage(dragStart, canvas);
+            const auto anchor = geometry::ImagePixelAt(dragStart, canvas, source);
             const auto dpi = GetDpiForWindow(window);
             const bool valid = !IsRectEmpty(&bounds) &&
                 (bounds.right - bounds.left >= GetSystemMetricsForDpi(SM_CXDRAG, dpi) ||
                  bounds.bottom - bounds.top >= GetSystemMetricsForDpi(SM_CYDRAG, dpi));
             note.bounds = {};
             if (valid) {
-                const auto start = ToImage({bounds.left, bounds.top}, canvas);
-                const auto end = ToImage({bounds.right, bounds.bottom}, canvas);
+                const auto start = ToImage({bounds.left, bounds.top}, canvas, source);
+                const auto end = ToImage({bounds.right, bounds.bottom}, canvas, source);
                 const LONG x = std::min(start.x, source.cx - 1);
                 const LONG y = std::min(start.y, source.cy - 1);
                 note.bounds = {x, y, std::max(x + 1, end.x), std::max(y + 1, end.y)};
@@ -1143,6 +1165,10 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         }
         if (GetKeyState(VK_CONTROL) >= 0) break;
+        if (wParam == 'S') {
+            if ((lParam & 0x40000000) == 0) PostMessageW(window, previewSaveMessage, 0, 0);
+            return 0;
+        }
         if (wParam == 'Z') {
             if (adjustment.index >= 0) FinishAdjustment(false);
             FinishEditor(true);
@@ -1158,23 +1184,40 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         }
         break;
+    case previewSaveMessage: {
+        if (!latest || !IsWindowEnabled(window)) return 0;
+        const HWND editing = editor;
+        const auto snapshot = ComposePreview();
+        const HRESULT result = snapshot ? SavePngAs(window, *snapshot) : E_OUTOFMEMORY;
+        if (window == preview && result != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            SetWindowTextW(window, SUCCEEDED(result) ? L"Devez Capture · PNG 저장됨" : L"Devez Capture · PNG 저장 실패");
+        }
+        if (editing && editing == editor && GetForegroundWindow() == window) SetFocus(editing);
+        return 0;
+    }
     case WM_SIZE:
-        PositionCaptionButtons(window);
-        if (adjustment.index >= 0) FinishAdjustment(false);
-        else draftGuide.Clear();
-        HideAnnotationButtons();
-        PositionEditor(true);
-        InvalidateRect(window, nullptr, FALSE);
+        LayoutPreview(window);
         return 0;
     case WM_EXITSIZEMOVE:
         RememberBounds(window);
         return 0;
     case WM_DPICHANGED: {
-        const auto& rect = *reinterpret_cast<const RECT*>(lParam);
+        RECT rect = *reinterpret_cast<const RECT*>(lParam);
+        if (!IsZoomed(window) && !IsIconic(window)) {
+            const auto work = MonitorWorkArea(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST));
+            rect = geometry::FitDpiChange(rect, work);
+        }
         SetWindowPos(window, nullptr, rect.left, rect.top, rect.right - rect.left,
                      rect.bottom - rect.top, SWP_NOACTIVATE | SWP_NOZORDER);
+        LayoutPreview(window);
         return 0;
     }
+    case WM_DISPLAYCHANGE:
+        KeepPreviewReachable(window);
+        return 0;
+    case WM_SETTINGCHANGE:
+        if (wParam == SPI_SETWORKAREA) KeepPreviewReachable(window);
+        break;
     case WM_SHOWWINDOW:
         if (!wParam) {
             HideAnnotationButtons();
@@ -1251,6 +1294,7 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
     latest = std::move(image);
     SetWindowTextW(preview, previewTitle);
     ShowWindow(preview, IsIconic(preview) ? SW_RESTORE : SW_SHOW);
+    KeepPreviewReachable(preview);
     SetForegroundWindow(preview);
     RedrawWindow(preview, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
     return true;

@@ -1,6 +1,7 @@
 #include "preview.h"
 #include "hotkeys.h"
 #include "drag_outline.h"
+#include "geometry.h"
 #include "ui_graphics.h"
 #include "resource.h"
 
@@ -12,6 +13,7 @@
 #include <windowsx.h>
 
 namespace {
+using geometry::DragBounds;
 constexpr wchar_t appName[] = L"Devez Capture";
 constexpr wchar_t hostClass[] = L"DevezCapture.Host";
 constexpr wchar_t selectorClass[] = L"DevezCapture.Selector";
@@ -43,15 +45,6 @@ POINT windowAnchor;
 bool dragging;
 bool paintSelection;
 std::future<std::unique_ptr<Image>> windowImage;
-
-constexpr RECT DragBounds(POINT a, POINT b) {
-    return {std::min(a.x, b.x), std::min(a.y, b.y), std::max(a.x, b.x), std::max(a.y, b.y)};
-}
-
-static_assert([] {
-    const auto bounds = DragBounds({200, 100}, {-30, -20});
-    return bounds.left == -30 && bounds.top == -20 && bounds.right == 200 && bounds.bottom == 100;
-}());
 
 RECT VirtualDesktop() {
     const LONG x = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -278,10 +271,9 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
             CloseSelector();
             CaptureAt(target, screen);
         } else if (dragging) {
-            RECT bounds = DragBounds(dragStart, local);
-            OffsetRect(&bounds, selectionDesktop.left, selectionDesktop.top);
+            const auto bounds = geometry::DesktopSelection(selectionDesktop, dragStart, local);
             CloseSelector();
-            if (IntersectRect(&bounds, &bounds, &selectionDesktop)) {
+            if (!IsRectEmpty(&bounds)) {
                 DwmFlush();
                 ShowResult(CaptureDesktop(bounds), screen);
             } else {
@@ -362,6 +354,7 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
                 L"텍스트 상자는 입력에 맞게 늘어나고 적용하면 글자에 맞게 줄어듭니다.\r\n"
                 L"Ctrl+Z로 주석 변경을 되돌립니다. 텍스트 입력 중에는 Ctrl+Z/A/C/X/V가 텍스트에 적용됩니다.\r\n"
                 L"Ctrl+C는 주석이 포함된 이미지를 복사하고 창을 닫은 뒤 Windows 알림을 띄웁니다.\r\n"
+                L"Ctrl+S는 편집 내용을 포함한 원본 크기의 PNG를 저장합니다.\r\n"
                 L"미리보기 위치와 크기, 도구 크기는 다음 실행에도 기억합니다.\r\n"
                 L"\r\n트레이의 단축키 설정에서 캡처 단축키를 변경하고, 종료 메뉴에서 앱을 닫습니다.";
         SetDlgItemTextW(dialog, IDC_HELP_TEXT, help.c_str());
@@ -409,7 +402,13 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     }
     switch (message) {
     case WM_HOTKEY:
-        if (const int mode = CaptureModeForHotkey(wParam)) BeginCapture(static_cast<Mode>(mode));
+        if (const int mode = CaptureModeForHotkey(wParam)) {
+            constexpr WORD modifiers = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
+            if (HIWORD(lParam) == 'S' && (LOWORD(lParam) & modifiers) == MOD_CONTROL && preview &&
+                GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == preview) {
+                if (IsWindowEnabled(preview)) PostMessageW(preview, previewSaveMessage, 0, 0);
+            } else BeginCapture(static_cast<Mode>(mode));
+        }
         return 0;
     case trayMessage:
         if (LOWORD(lParam) == WM_CONTEXTMENU || LOWORD(lParam) == NIN_SELECT ||

@@ -22,6 +22,8 @@
 
 텍스트 입력을 마치고 `Ctrl+C`를 누르면 주석이 포함된 원본 크기 이미지가 복사되고 창이 닫힙니다. Windows 알림에 **편집된 미리보기 복사됨**이 표시됩니다. 트레이의 **도움말**에서 동작과 현재 단축키를 확인하고 **단축키 설정**에서 단축키를 바꿀 수 있습니다.
 
+`Ctrl+S`를 누르면 입력 중인 텍스트를 포함한 현재 편집 내용을 원본 크기 PNG로 저장할 위치를 선택할 수 있습니다.
+
 앱에 포함된 Pretendard 글꼴과 참고한 창 제어 아이콘의 라이선스는 `assets`에 있습니다.
 
 ## 빌드
@@ -33,6 +35,8 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 .\build\Release\DevezCapture.exe
 ```
+
+회귀 테스트는 `ctest --test-dir build -C Release --output-on-failure`로 실행합니다. 4K PNG의 원본 픽셀과 여러 모니터 배치·혼합 배율의 좌표 계산을 검증합니다.
 
 전체 화면과 영역은 GDI로 픽셀을 메모리에 복사합니다. 창을 선택한 경우에만 Direct3D를 불러와 Windows Graphics Capture로 해당 창의 한 프레임을 읽습니다. 미리보기는 한 장을 메모리에 유지하고 닫으면 해제합니다. [GDI BitBlt](https://learn.microsoft.com/windows/win32/api/wingdi/nf-wingdi-bitblt), [Windows Graphics Capture 창 캡처](https://learn.microsoft.com/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createforwindow)
 

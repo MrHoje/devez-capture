@@ -1,4 +1,5 @@
 #include "capture.h"
+#include "geometry.h"
 
 #include <algorithm>
 #include <cstring>
@@ -24,6 +25,30 @@ Image::~Image() {
     if (bitmap) DeleteObject(bitmap);
 }
 
+namespace {
+void ClearMonitorGaps(HDC buffer, RECT capture) {
+    struct Mask {
+        RECT capture;
+        HRGN gaps;
+        HRGN monitor;
+    } mask{capture, CreateRectRgn(0, 0, capture.right - capture.left, capture.bottom - capture.top), CreateRectRgn(0, 0, 0, 0)};
+    if (mask.gaps && mask.monitor) {
+        const auto subtractMonitor = [](HMONITOR, HDC, LPRECT bounds, LPARAM data) -> BOOL {
+            const auto& current = *reinterpret_cast<const Mask*>(data);
+            const auto pixels = geometry::MonitorPixels(current.capture, *bounds);
+            if (IsRectEmpty(&pixels)) return TRUE;
+            return SetRectRgn(current.monitor, pixels.left, pixels.top, pixels.right, pixels.bottom) &&
+                   CombineRgn(current.gaps, current.gaps, current.monitor, RGN_DIFF) != ERROR;
+        };
+        if (EnumDisplayMonitors(nullptr, &capture, subtractMonitor, reinterpret_cast<LPARAM>(&mask))) {
+            FillRgn(buffer, mask.gaps, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        }
+    }
+    if (mask.monitor) DeleteObject(mask.monitor);
+    if (mask.gaps) DeleteObject(mask.gaps);
+}
+}
+
 std::unique_ptr<Image> CaptureDesktop(RECT bounds) {
     const SIZE size{bounds.right - bounds.left, bounds.bottom - bounds.top};
     auto image = std::make_unique<Image>(size);
@@ -38,6 +63,7 @@ std::unique_ptr<Image> CaptureDesktop(RECT bounds) {
         if (original) {
             copied = BitBlt(buffer, 0, 0, size.cx, size.cy, screen,
                             bounds.left, bounds.top, SRCCOPY | CAPTUREBLT) != FALSE;
+            if (copied && GetSystemMetrics(SM_CMONITORS) > 1) ClearMonitorGaps(buffer, bounds);
             GdiFlush();
             SelectObject(buffer, original);
         }
@@ -63,8 +89,9 @@ std::unique_ptr<Image> ReadFrame(ID3D11Device* device, ID3D11DeviceContext* cont
     const auto content = frame.ContentSize();
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
-    const SIZE size{std::min<LONG>(content.Width, static_cast<LONG>(desc.Width)),
-                    std::min<LONG>(content.Height, static_cast<LONG>(desc.Height))};
+    const SIZE size{content.Width, content.Height};
+    if (size.cx <= 0 || size.cy <= 0 || static_cast<UINT>(size.cx) > desc.Width ||
+        static_cast<UINT>(size.cy) > desc.Height) return {};
     auto image = std::make_unique<Image>(size);
     if (!image->bitmap) return {};
 
@@ -97,8 +124,8 @@ std::unique_ptr<Image> GrabWindow(HWND target) {
     GraphicsCaptureItem item{nullptr};
     winrt::check_hresult(factory->CreateForWindow(target, winrt::guid_of<GraphicsCaptureItem>(),
                                                  winrt::put_abi(item)));
-    const auto size = item.Size();
-    if (size.Width <= 0 || size.Height <= 0) return {};
+    auto poolSize = item.Size();
+    if (poolSize.Width <= 0 || poolSize.Height <= 0) return {};
 
     winrt::com_ptr<ID3D11Device> device;
     winrt::com_ptr<ID3D11DeviceContext> context;
@@ -118,8 +145,9 @@ std::unique_ptr<Image> GrabWindow(HWND target) {
     auto ready = std::make_shared<winrt::handle>(CreateEventW(nullptr, FALSE, FALSE, nullptr));
     if (!*ready) return {};
 
-    auto pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        interop.as<IDirect3DDevice>(), DirectXPixelFormat::B8G8R8A8UIntNormalized, 1, size);
+    const auto captureDevice = interop.as<IDirect3DDevice>();
+    constexpr auto format = DirectXPixelFormat::B8G8R8A8UIntNormalized;
+    auto pool = Direct3D11CaptureFramePool::CreateFreeThreaded(captureDevice, format, 1, poolSize);
     auto session = pool.CreateCaptureSession(item);
     std::unique_ptr<Image> image;
     try {
@@ -127,11 +155,23 @@ std::unique_ptr<Image> GrabWindow(HWND target) {
             [ready](const auto&, const auto&) { SetEvent(ready->get()); });
         session.IsCursorCaptureEnabled(false);
         session.StartCapture();
-        if (WaitForSingleObject(ready->get(), 700) == WAIT_OBJECT_0) {
-            if (auto frame = pool.TryGetNextFrame()) {
-                image = ReadFrame(device.get(), context.get(), frame);
+        const ULONGLONG deadline = GetTickCount64() + 700;
+        for (;;) {
+            const auto now = GetTickCount64();
+            if (now >= deadline || WaitForSingleObject(ready->get(), static_cast<DWORD>(deadline - now)) != WAIT_OBJECT_0) break;
+            auto frame = pool.TryGetNextFrame();
+            if (!frame) continue;
+            const auto content = frame.ContentSize();
+            if (content.Width > 0 && content.Height > 0 &&
+                (content.Width > poolSize.Width || content.Height > poolSize.Height)) {
                 frame.Close();
+                poolSize = content;
+                pool.Recreate(captureDevice, format, 1, poolSize);
+                continue;
             }
+            image = ReadFrame(device.get(), context.get(), frame);
+            frame.Close();
+            break;
         }
     } catch (...) {
         // 창이 닫히거나 그래픽 장치가 바뀌어도 캡처 세션을 정리한다.
