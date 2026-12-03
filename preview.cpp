@@ -123,7 +123,13 @@ std::optional<Annotation> copiedNote;  // note held by Ctrl+C/X for Ctrl+V
 int stroke = 2;
 int fontSize = 24;
 int stampSize = 40;
-int nextStamp = 1;
+// Boxes and stamps count apart, each from its highest number still on the image; clearing them restarts at 1.
+int NextStamp(Tool tool) {
+    int highest = 0;
+    for (const auto& note : annotations)
+        if (note.tool == tool) highest = std::max(highest, _wtoi(note.text.c_str()));
+    return highest + 1;
+}
 // Image rect in client pixels while zoomed with Ctrl+wheel; empty means fit to the window.
 RECT zoomView{};
 
@@ -132,7 +138,6 @@ struct Tab {
     std::unique_ptr<Image> image;
     std::vector<Annotation> annotations;
     std::vector<UndoEntry> history;
-    int nextStamp = 1;
     wchar_t capturedAt[20]{};
     RECT zoomView{};
     bool masking{};
@@ -154,7 +159,6 @@ void SwapActive() {
     std::swap(latest, tab.image);
     std::swap(annotations, tab.annotations);
     std::swap(history, tab.history);
-    std::swap(nextStamp, tab.nextStamp);
     std::swap(capturedAt, tab.capturedAt);
     std::swap(zoomView, tab.zoomView);
     std::swap(masking, tab.masking);
@@ -760,7 +764,6 @@ void UndoNote() {
     const auto at = annotations.begin() + entry.index;
     switch (entry.change) {
     case Change::Add:
-        if (at->tool == Tool::Stamp || at->tool == Tool::Box) --nextStamp;
         annotations.erase(at);
         break;
     case Change::Remove: annotations.insert(at, std::move(entry.before)); break;
@@ -1554,7 +1557,6 @@ void CombineTabs(HWND window, int left, int right) {
         OffsetRect(&note.bounds, offset, 0);
         merged.annotations.push_back(std::move(note));
     }
-    merged.nextStamp = std::max(a.nextStamp, b.nextStamp);
     SYSTEMTIME now{};
     GetLocalTime(&now);
     swprintf_s(merged.capturedAt, L"%04d-%02d-%02d %02d:%02d:%02d", now.wYear, now.wMonth, now.wDay,
@@ -1731,7 +1733,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             const auto source = ImageSize(*latest);
             const auto anchor = geometry::ImagePixelAt(point, canvas, source);
             const int size = std::clamp(ScreenSize(stampSize, ScreenShortSide()), 16, MaxStamp());
-            annotations.push_back({StampBounds(anchor, source, size), Tool::Stamp, size, std::to_wstring(nextStamp++)});
+            annotations.push_back({StampBounds(anchor, source, size), Tool::Stamp, size, std::to_wstring(NextStamp(Tool::Stamp))});
             selected = static_cast<int>(annotations.size()) - 1;
             history.push_back({Change::Add, selected, {}});
             ScheduleAutoCopy();
@@ -1886,7 +1888,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                     selected = -1;
                 }
             } else if (adding) {
-                annotations[selected].text = std::to_wstring(nextStamp++);
+                annotations[selected].text = std::to_wstring(NextStamp(Tool::Box));
                 history.push_back({Change::Add, selected, {}});
                 ScheduleAutoCopy();
             }
@@ -2015,7 +2017,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             const LONG dy = std::clamp(20L, -from.top, source.cy - from.bottom);
             OffsetRect(&from, dx, dy);
             auto note = *copiedNote;
-            if (note.tool == Tool::Box || note.tool == Tool::Stamp) note.text = std::to_wstring(nextStamp++);
+            if (note.tool == Tool::Box || note.tool == Tool::Stamp) note.text = std::to_wstring(NextStamp(note.tool));
             annotations.push_back(std::move(note));
             history.push_back({Change::Add, static_cast<int>(annotations.size()) - 1, {}});
             Select(static_cast<int>(annotations.size()) - 1);

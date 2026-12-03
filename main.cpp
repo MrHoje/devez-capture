@@ -248,7 +248,7 @@ RECT PartAt(HWND window, POINT point) {
     return bounds;
 }
 
-constexpr int windowMargin = 5;  // 창 둘레 여백(px)도 함께 캡처
+constexpr int windowMargin = 3;  // 창 둘레 여백(px)도 함께 캡처
 
 WindowTarget TargetAt(POINT point) {
     WindowTarget target{point};
