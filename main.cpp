@@ -112,7 +112,12 @@ void Notify(const wchar_t* message, DWORD flags = NIIF_WARNING) {
     Shell_NotifyIconW(NIM_MODIFY, &icon);
 }
 
+void CloakPreview(BOOL cloak) {
+    if (preview) DwmSetWindowAttribute(preview, DWMWA_CLOAK, &cloak, sizeof(cloak));
+}
+
 void RestorePreview() {
+    CloakPreview(FALSE);
     if (preview && previewWasVisible) ShowWindow(preview, SW_SHOWNOACTIVATE);
 }
 
@@ -126,7 +131,7 @@ void ShowResult(std::unique_ptr<Image> image, POINT anchor) {
     if (!PresentPreview(std::move(image), anchor, instance)) {
         RestorePreview();
         Notify(L"미리보기 창을 열 수 없습니다.");
-    }
+    } else CloakPreview(FALSE);
 }
 
 void CloseSelector() {
@@ -379,7 +384,8 @@ void BeginCapture(Mode mode) {
     // A preview hidden with X must stay hidden when this capture is cancelled.
     if (!selector) previewWasVisible = preview && IsWindowVisible(preview);
     CloseSelector();
-    if (preview) ShowWindow(preview, SW_HIDE);
+    // Cloak instead of hiding: hiding the active preview hands activation to the window below and raises it.
+    CloakPreview(TRUE);
 
     const auto desktop = VirtualDesktop();
     if (mode == Mode::Screen) {
@@ -406,6 +412,9 @@ void BeginCapture(Mode mode) {
         Notify(L"캡처 선택 창을 열 수 없습니다.");
         return;
     }
+    // Without this the shell takes the monitor-covering selector for a fullscreen app and drops the taskbars
+    // below other windows, so whatever sat behind them pops up.
+    SetPropW(selector, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
     ShowWindow(selector, SW_SHOW);
     SetForegroundWindow(selector);
     if (mode == Mode::Window) {

@@ -24,8 +24,13 @@ namespace {
 using geometry::ToCanvas;
 using geometry::ToImage;
 constexpr wchar_t previewClass[] = L"DevezCapture.Preview";
-constexpr wchar_t previewTitle[] = L"DevezCapture";
-constexpr wchar_t editTitle[] = L"DevezCapture · 텍스트 편집";
+wchar_t capturedAt[20]{};  // 제목 맨 앞에 보이는 캡처 시각 "YYYY-MM-DD HH:MM:SS"
+
+void SetTitle(HWND window, std::wstring_view status = {}) {
+    std::wstring title = capturedAt;
+    if (!status.empty()) title.append(L" · ").append(status);
+    SetWindowTextW(window, title.c_str());
+}
 constexpr wchar_t settingsKey[] = L"Software\\Devez Capture";
 constexpr DWORD previewStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 constexpr DWORD previewExStyle = WS_EX_APPWINDOW;
@@ -58,6 +63,7 @@ struct MaskResult {
 };
 unsigned maskGeneration;
 bool masking;
+unsigned pendingMask;  // generation the shown capture's masking waits for
 bool copyAfterMask;
 bool saveAfterMask;
 bool autoMask = true;
@@ -74,6 +80,7 @@ struct Annotation {
     Tool tool = Tool::None;
     int size{};
     std::wstring text;
+    bool filled{};  // Box only: painted solid in the note color
 };
 
 enum class Change { Add, Remove, Edit };
@@ -105,10 +112,41 @@ std::vector<Annotation> annotations;
 std::vector<UndoEntry> history;
 Annotation draft;
 int selected = -1;
+std::optional<Annotation> copiedNote;  // note held by Ctrl+C/X for Ctrl+V
 int stroke = 2;
 int fontSize = 24;
 int stampSize = 40;
 int nextStamp = 1;
+// Image rect in client pixels while zoomed with Ctrl+wheel; empty means fit to the window.
+RECT zoomView{};
+
+// The shown capture lives in the globals above; its slot holds the empties until SwapActive trades them back.
+struct Tab {
+    std::unique_ptr<Image> image;
+    std::vector<Annotation> annotations;
+    std::vector<UndoEntry> history;
+    int nextStamp = 1;
+    wchar_t capturedAt[20]{};
+    RECT zoomView{};
+    bool masking{};
+    unsigned pendingMask{};
+};
+constexpr size_t maxTabs = 10;
+std::vector<Tab> tabs;
+int activeTab = -1;
+int hotTab = -1;  // tab under the pointer
+
+void SwapActive() {
+    auto& tab = tabs[activeTab];
+    std::swap(latest, tab.image);
+    std::swap(annotations, tab.annotations);
+    std::swap(history, tab.history);
+    std::swap(nextStamp, tab.nextStamp);
+    std::swap(capturedAt, tab.capturedAt);
+    std::swap(zoomView, tab.zoomView);
+    std::swap(masking, tab.masking);
+    std::swap(pendingMask, tab.pendingMask);
+}
 UINT textModifier = VK_MENU;
 int wheel = 0;
 int wheelNote = -1;
@@ -219,16 +257,125 @@ static_assert(StampBounds({99, 59}, {100, 60}, 40).left == 60 &&
 
 // A box's number sits just outside its right border, below the corner handle, and grows with the border.
 constexpr RECT BoxStampBounds(RECT box, int thickness, SIZE image) {
-    const int diameter = std::max(20, thickness * 3 + 14);
-    return StampBounds({box.right + 4 + diameter / 2, box.top + diameter + diameter / 2}, image, diameter);
+    // Only multiples of the border, which already follows the screen scale, so the number scales with it.
+    const int diameter = std::max(20, thickness * 7);
+    return StampBounds({box.right + thickness * 2 + diameter / 2, box.top + diameter + diameter / 2}, image, diameter);
 }
 
-static_assert(BoxStampBounds({10, 30, 50, 60}, 4, {100, 100}).left == 54 &&
-              BoxStampBounds({10, 30, 50, 60}, 2, {100, 100}).bottom == 70 &&
+static_assert(BoxStampBounds({10, 30, 50, 60}, 4, {200, 200}).left == 58 &&
+              BoxStampBounds({10, 30, 50, 60}, 2, {200, 200}).bottom == 70 &&
               BoxStampBounds({10, 0, 100, 60}, 4, {100, 100}).right == 100);
+
+// Box and stamp sizes are saved for a 1080p screen and grow with the monitor so they read the same on 1440p or 4K.
+constexpr int ScreenSize(int saved, LONG shortSide) {
+    return shortSide > 1080 ? static_cast<int>((saved * static_cast<long long>(shortSide) + 540) / 1080) : saved;
+}
+constexpr int SavedSize(int size, LONG shortSide) {
+    return shortSide > 1080 ? std::max(1, static_cast<int>((size * 1080LL + shortSide / 2) / shortSide)) : size;
+}
+
+static_assert(ScreenSize(2, 2160) == 4 && ScreenSize(40, 1440) == 53 && ScreenSize(40, 768) == 40 &&
+              SavedSize(4, 2160) == 2 && SavedSize(1, 2160) == 1 && SavedSize(53, 1440) == 40);
+
+RECT TabStrip(HWND window) {
+    RECT strip = CaptionRect(window);
+    strip.top = strip.bottom;
+    strip.bottom += UiScale(window, 34);
+    return strip;
+}
+
+// Widths stay fixed up to the full ten tabs so a tab never moves under the pointer as captures arrive.
+RECT TabRect(HWND window, int index) {
+    const auto strip = TabStrip(window);
+    const LONG inset = UiScale(window, 6);
+    const LONG width = std::min<LONG>(UiScale(window, 110), (strip.right - strip.left - 2 * inset) / static_cast<LONG>(maxTabs));
+    const LONG left = strip.left + inset + index * width;
+    return {left, strip.top + inset, left + width, strip.bottom};
+}
+
+int TabAt(HWND window, POINT point) {
+    for (int i = 0; i < static_cast<int>(tabs.size()); ++i) {
+        const auto bounds = TabRect(window, i);
+        if (PtInRect(&bounds, point)) return i;
+    }
+    return -1;
+}
+
+void PaintTabs(HDC dc, HWND window, RECT dirty) {
+    const auto strip = TabStrip(window);
+    RECT part{};
+    if (!IntersectRect(&part, &strip, &dirty)) return;
+    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    // Same gray as the title bar so the two read as one header.
+    SetDCBrushColor(dc, RGB(243, 243, 243));
+    FillRect(dc, &part, brush);
+    const LONG fontHeight = UiScale(window, 12);
+    HFONT regular = AppFont(fontHeight, CLEARTYPE_QUALITY);
+    HFONT bold = CreateFontW(-fontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard");
+    const auto originalFont = regular ? SelectObject(dc, regular) : nullptr;
+    SetBkMode(dc, TRANSPARENT);
+    const int radius = UiScale(window, 8);
+    const LONG gap = UiScale(window, 8);
+    for (int i = 0; i < static_cast<int>(tabs.size()); ++i) {
+        auto bounds = TabRect(window, i);
+        const bool active = i == activeTab;
+        // The shown tab takes the image area's color so it reads as joined to the capture below.
+        if (active || i == hotTab) FillTopRounded(dc, bounds, radius, active ? emptyArea : RGB(233, 233, 233));
+        // Dividers only between two plain tabs; a filled tab is its own edge.
+        if (i > 0 && !active && i - 1 != activeTab && i != hotTab && i - 1 != hotTab) {
+            RECT divider{bounds.left, bounds.top + gap, bounds.left + 1, bounds.bottom - gap};
+            SetDCBrushColor(dc, RGB(208, 208, 208));
+            FillRect(dc, &divider, brush);
+        }
+        if (regular && bold) SelectObject(dc, active ? bold : regular);
+        SetTextColor(dc, active ? RGB(27, 27, 27) : RGB(92, 92, 92));
+        // Only the time part of "YYYY-MM-DD HH:MM:SS"; the title shows the full date.
+        const wchar_t* time = (active ? capturedAt : tabs[i].capturedAt) + 11;
+        DrawTextW(dc, time, -1, &bounds, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    if (regular) {
+        SelectObject(dc, originalFont);
+        DeleteObject(regular);
+    }
+    if (bold) DeleteObject(bold);
+}
+
+void SetHotTab(HWND window, int index) {
+    if (index == hotTab) return;
+    hotTab = index;
+    if (index >= 0) TrackLeave(window);
+    const auto strip = TabStrip(window);
+    InvalidateRect(window, &strip, FALSE);
+}
+
+RECT Viewport(HWND window) {
+    RECT client{};
+    GetClientRect(window, &client);
+    client.top = std::min(client.bottom, TabStrip(window).bottom);
+    return client;
+}
+
+// The larger of the monitor's short side and the 1080 the image would need to fit the window at 1:1, so a
+// multi-monitor capture shrunk to fit still shows boxes and stamps at the usual size.
+LONG ScreenShortSide() {
+    MONITORINFO info{sizeof(info)};
+    LONG side = GetMonitorInfoW(MonitorFromWindow(preview, MONITOR_DEFAULTTONEAREST), &info)
+                    ? std::min(info.rcMonitor.right - info.rcMonitor.left, info.rcMonitor.bottom - info.rcMonitor.top)
+                    : 1080;
+    if (latest) {
+        const auto image = ImageSize(*latest);
+        const auto fit = geometry::FitImage(image, Viewport(preview));
+        if (fit.right > fit.left) side = std::max<LONG>(side, MulDiv(1080, image.cx, fit.right - fit.left));
+    }
+    return side;
+}
+
+int MaxStamp() { return ScreenSize(160, ScreenShortSide()); }
 
 void RememberToolSize(Tool tool, int size) {
     auto& setting = tool == Tool::Stamp ? stampSize : tool == Tool::Text ? fontSize : stroke;
+    if (tool != Tool::Text) size = SavedSize(size, ScreenShortSide());
     if (tool == Tool::Stamp) size = std::clamp(size, 16, 160);
     if (setting == size) return;
     setting = size;
@@ -237,15 +384,6 @@ void RememberToolSize(Tool tool, int size) {
                     REG_DWORD, &value, sizeof(value));
 }
 
-RECT Viewport(HWND window) {
-    RECT client{};
-    GetClientRect(window, &client);
-    client.top = CaptionRect(window).bottom;
-    return client;
-}
-
-// Image rect in client pixels while zoomed with Ctrl+wheel; empty means fit to the window.
-RECT zoomView{};
 POINT panFrom{};
 bool panning;
 
@@ -308,6 +446,12 @@ void DrawAnnotation(HDC dc, const Annotation& note, RECT canvas, SIZE source) {
         return;
     }
     if (note.tool == Tool::Box) {
+        if (note.filled) {
+            if (HBRUSH fill = CreateSolidBrush(noteColor)) {
+                FillRect(dc, &box, fill);
+                DeleteObject(fill);
+            }
+        }
         DrawBox(dc, box, Scaled(note.size, canvas, source));
         if (!note.text.empty()) {
             DrawStamp(dc, ToCanvas(BoxStampBounds(note.bounds, note.size, source), canvas, source), note.text, noteColor);
@@ -408,16 +552,16 @@ bool CopyImage(HWND owner, bool keepHistory = true) {
 }
 
 void CopyPreview(HWND window) {
-    SetWindowTextW(window, CopyImage(window) ? L"DevezCapture · 복사됨" : L"DevezCapture · 복사 실패");
+    SetTitle(window, CopyImage(window) ? L"복사됨" : L"복사 실패");
 }
 
-// Debounced so a burst of edits copies once; skipped while masking so unmasked pixels never reach the clipboard.
+// Debounced so a burst of edits copies once; skipped while masking, which copies when it ends.
 void ScheduleAutoCopy() {
     if (preview) SetTimer(preview, autoCopyTimer, 300, nullptr);
 }
 
 void StartMasking() {
-    const auto generation = ++maskGeneration;
+    const auto generation = pendingMask = ++maskGeneration;
     copyAfterMask = saveAfterMask = masking = false;
     if (!autoMask) return;
     const auto size = ImageSize(*latest);
@@ -434,28 +578,38 @@ void StartMasking() {
             masking = false;
         }
     }
-    if (!masking) SetWindowTextW(preview, L"DevezCapture · 개인정보 자동 가림 실패");
+    if (!masking) SetTitle(preview, L"개인정보 자동 가림 실패");
+}
+
+void AddMasks(std::vector<Annotation>& notes, std::vector<UndoEntry>& undo, const std::vector<RECT>& areas) {
+    for (const auto& area : areas) {
+        undo.push_back({Change::Add, static_cast<int>(notes.size()), {}});
+        notes.push_back({area, Tool::Mask, 0, {}});
+    }
 }
 
 void ApplyMasks(HWND window, std::unique_ptr<MaskResult> result) {
-    if (result->generation != maskGeneration || !masking) return;
+    if (result->generation != pendingMask || !masking) {
+        // The capture was moved to a background tab while OCR ran; a dropped tab's result finds no match.
+        for (auto& tab : tabs) {
+            if (!tab.masking || tab.pendingMask != result->generation) continue;
+            tab.masking = false;
+            if (result->areas) AddMasks(tab.annotations, tab.history, *result->areas);
+        }
+        return;
+    }
     masking = false;
     const bool copy = std::exchange(copyAfterMask, false);
     const bool save = std::exchange(saveAfterMask, false);
     if (!result->areas) {
-        SetWindowTextW(window, L"DevezCapture · 개인정보 자동 가림 실패 · Windows OCR 언어를 확인하세요");
+        SetTitle(window, L"개인정보 자동 가림 실패 · Windows OCR 언어를 확인하세요");
     } else {
-        for (const auto& area : *result->areas) {
-            history.push_back({Change::Add, static_cast<int>(annotations.size()), {}});
-            annotations.push_back({area, Tool::Mask, 0, {}});
-        }
+        AddMasks(annotations, history, *result->areas);
         if (!result->areas->empty()) {
-            const auto title = L"DevezCapture · 개인정보 " + std::to_wstring(result->areas->size()) + L"곳 가림";
-            SetWindowTextW(window, title.c_str());
+            SetTitle(window, L"개인정보 " + std::to_wstring(result->areas->size()) + L"곳 가림");
             InvalidateRect(window, nullptr, FALSE);
         }
     }
-    // The first copy of a capture waits for masking so unmasked pixels never reach the clipboard.
     if (copy) CopyPreview(window);
     else CopyImage(window, false);
     if (save) PostMessageW(window, previewSaveMessage, 0, 0);
@@ -556,7 +710,7 @@ void FinishEditor(bool keep) {
     editorFont = nullptr;
     editorFontHeight = 0;
     editBefore = {};
-    SetWindowTextW(preview, previewTitle);
+    SetTitle(preview);
     InvalidateRect(preview, nullptr, FALSE);
 }
 
@@ -780,7 +934,7 @@ bool OpenEditor(bool adding = false) {
     SetFocus(edit);
     const int caret = GetWindowTextLengthW(edit);
     SendMessageW(edit, EM_SETSEL, caret, caret);
-    SetWindowTextW(preview, editTitle);
+    SetTitle(preview, L"텍스트 편집");
     return true;
 }
 
@@ -885,7 +1039,9 @@ int HitNote(POINT point, Tool tool = Tool::None, LONG slop = 0) {
 
 int NoteAt(POINT point) {
     const auto canvas = Canvas(preview);
-    if (!PtInRect(&canvas, point)) return -1;
+    const auto viewport = Viewport(preview);
+    // A zoomed image runs under the tab strip, where clicks pick tabs.
+    if (!PtInRect(&canvas, point) || !PtInRect(&viewport, point)) return -1;
     const auto source = ImageSize(*latest);
     // A band around each note makes thin strokes easy to grab.
     return HitNote(geometry::ImagePixelAt(point, canvas, source), Tool::None,
@@ -1049,6 +1205,7 @@ void PaintPreview(HDC dc, HWND window, RECT dirty) {
     SetDCBrushColor(dc, emptyArea);
     FillRect(dc, &dirty, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     PaintTitleBar(dc, window, dirty);
+    PaintTabs(dc, window, dirty);
     const auto canvas = Canvas(window);
     if (IsRectEmpty(&canvas)) return;
     const auto size = ImageSize(*latest);
@@ -1121,6 +1278,79 @@ void LayoutPreview(HWND window) {
     if (!IsRectEmpty(&zoomView)) ZoomAt(window, {}, 0);
     PositionEditor();
     InvalidateRect(window, nullptr, FALSE);
+}
+
+// Ends any edit on the shown capture and parks it in its tab.
+void StashActive(HWND window) {
+    if (activeTab < 0) return;
+    FinishEditor(true);
+    FinishAdjustment(false);
+    draft = {};
+    draftGuide.Clear();
+    if (GetCapture() == window) ReleaseCapture();
+    // A pending auto copy belongs to this capture, so flush it before the capture leaves the globals.
+    if (KillTimer(window, autoCopyTimer) && !masking) CopyImage(window, false);
+    copyAfterMask = saveAfterMask = false;
+    SwapActive();
+}
+
+void SwitchTab(HWND window, int index) {
+    if (index == activeTab) return;
+    StashActive(window);
+    activeTab = index;
+    SwapActive();
+    selected = -1;
+    wheelNote = -1;
+    wheel = 0;
+    SetTitle(window);
+    if (!masking) CopyImage(window, false);
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+void CopyShown(HWND window) {
+    FinishEditor(true);
+    if (masking) {
+        copyAfterMask = true;
+        SetTitle(window, L"개인정보를 가린 뒤 복사합니다…");
+    } else CopyPreview(window);
+}
+
+void CloseTab(HWND window) {
+    // The last capture closes the window, the same as Esc.
+    if (tabs.size() <= 1) {
+        DestroyWindow(window);
+        return;
+    }
+    StashActive(window);
+    tabs.erase(tabs.begin() + activeTab);
+    const int next = std::min(activeTab, static_cast<int>(tabs.size()) - 1);
+    activeTab = hotTab = -1;  // the closed tab's slot is gone, so nothing to stash
+    SwitchTab(window, next);
+}
+
+void ShowTabMenu(HWND window, POINT point, int tab) {
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    enum : UINT { save = 1, copy, close };
+    AppendMenuW(menu, MF_STRING, save, L"저장\tCtrl+S");
+    AppendMenuW(menu, MF_STRING, copy, L"복사\tCtrl+C");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, close, L"닫기");
+    ClientToScreen(window, &point);
+    const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
+    DestroyMenu(menu);
+    // Closing another tab leaves the shown one; save and copy act on the shown image, so they switch first.
+    if (command == close && tab != activeTab) {
+        tabs.erase(tabs.begin() + tab);
+        if (tab < activeTab) --activeTab;
+        hotTab = -1;
+        InvalidateRect(window, nullptr, FALSE);
+        return;
+    }
+    if (command) SwitchTab(window, tab);
+    if (command == save) PostMessageW(window, previewSaveMessage, 0, 0);
+    else if (command == copy) CopyShown(window);
+    else if (command == close) CloseTab(window);
 }
 
 LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -1215,8 +1445,14 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case WM_RBUTTONDOWN: {
         if (draft.tool != Tool::None || adjustment.index >= 0 || panning) return 0;
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        // Right-clicking a tab offers save, copy and close for it without showing it.
+        if (const int tab = TabAt(window, point); tab >= 0) {
+            ShowTabMenu(window, point, tab);
+            return 0;
+        }
         const auto canvas = Canvas(window);
-        if (!PtInRect(&canvas, point)) return 0;
+        const auto viewport = Viewport(window);
+        if (!PtInRect(&canvas, point) || !PtInRect(&viewport, point)) return 0;
         FinishEditor(true);
         Select(-1);
         dragStart = point;
@@ -1229,6 +1465,10 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case WM_LBUTTONDOWN: {
         if (draft.tool != Tool::None || adjustment.index >= 0 || panning) return 0;
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (const auto strip = TabStrip(window); PtInRect(&strip, point)) {
+            if (const int tab = TabAt(window, point); tab >= 0) SwitchTab(window, tab);
+            return 0;
+        }
         FinishEditor(true);
         const auto canvas = Canvas(window);
         if (GetKeyState(static_cast<int>(textModifier)) < 0) {
@@ -1237,7 +1477,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             if (!PtInRect(&canvas, point)) return 0;
             const auto source = ImageSize(*latest);
             const auto anchor = geometry::ImagePixelAt(point, canvas, source);
-            annotations.push_back({StampBounds(anchor, source, stampSize), Tool::Stamp, stampSize, std::to_wstring(nextStamp++)});
+            const int size = std::clamp(ScreenSize(stampSize, ScreenShortSide()), 16, MaxStamp());
+            annotations.push_back({StampBounds(anchor, source, size), Tool::Stamp, size, std::to_wstring(nextStamp++)});
             selected = static_cast<int>(annotations.size()) - 1;
             history.push_back({Change::Add, selected, {}});
             ScheduleAutoCopy();
@@ -1250,7 +1491,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         if (hit >= 0) BeginAdjustment(point, handle);
         else if (PtInRect(&canvas, point)) {
             dragStart = point;
-            draft = {{}, Tool::Box, stroke, {}};
+            draft = {{}, Tool::Box, std::max(1, ScreenSize(stroke, ScreenShortSide())), {}};
             paintDraft = false;
             wheel = 0;
             SetCapture(window);
@@ -1268,7 +1509,12 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case WM_MBUTTONUP:
         if (panning) ReleaseCapture();
         return 0;
+    case WM_MOUSELEAVE:
+        SetHotTab(window, -1);
+        return 0;
     case WM_MOUSEMOVE:
+        SetHotTab(window, panning || adjustment.index >= 0 || draft.tool != Tool::None
+                              ? -1 : TabAt(window, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}));
         if (panning) {
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             OffsetRect(&zoomView, point.x - panFrom.x, point.y - panFrom.y);
@@ -1369,8 +1615,17 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     }
     case WM_LBUTTONDBLCLK:
         // The first click selected the note; double-clicking that same text opens it for editing.
+        // Double-clicking a box toggles its solid fill instead.
         if (!editor && adjustment.index < 0 && draft.tool == Tool::None && selected >= 0 &&
-            NoteAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) == selected) OpenEditor();
+            NoteAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) == selected) {
+            auto& note = annotations[selected];
+            if (note.tool == Tool::Box) {
+                history.push_back({Change::Edit, selected, note});
+                note.filled = !note.filled;
+                ScheduleAutoCopy();
+                InvalidateRect(window, nullptr, FALSE);
+            } else OpenEditor();
+        }
         return 0;
     case WM_CAPTURECHANGED:
         panning = false;
@@ -1401,7 +1656,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         if (!steps) return 0;
         const bool text = note->tool == Tool::Text;
         const bool stamp = note->tool == Tool::Stamp;
-        const int size = stamp ? std::clamp(note->size + 4 * steps, 16, 160) : WheelSize(text, note->size, steps);
+        const int size = stamp ? std::clamp(note->size + 4 * steps, 16, MaxStamp()) : WheelSize(text, note->size, steps);
         if (size == note->size) return 0;
         // One undo step per run of notches on the same note; the editor records its own change on finish.
         if (note != &draft && !editor && (wheelNote != selected || wheelHistory != history.size())) {
@@ -1461,12 +1716,28 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             if (!discarded) UndoNote();
             return 0;
         }
+        if ((wParam == 'C' || wParam == 'X') && selected >= 0 && adjustment.index < 0) {
+            copiedNote = annotations[selected];
+            if (wParam == 'X') DeleteNote(selected);
+            return 0;
+        }
+        if (wParam == 'V' && copiedNote && latest && adjustment.index < 0) {
+            // Each paste lands a step down-right of the last so copies do not stack invisibly.
+            const auto source = ImageSize(*latest);
+            auto& from = copiedNote->bounds;
+            const LONG dx = std::clamp(20L, -from.left, source.cx - from.right);
+            const LONG dy = std::clamp(20L, -from.top, source.cy - from.bottom);
+            OffsetRect(&from, dx, dy);
+            auto note = *copiedNote;
+            if (note.tool == Tool::Box || note.tool == Tool::Stamp) note.text = std::to_wstring(nextStamp++);
+            annotations.push_back(std::move(note));
+            history.push_back({Change::Add, static_cast<int>(annotations.size()) - 1, {}});
+            Select(static_cast<int>(annotations.size()) - 1);
+            ScheduleAutoCopy();
+            return 0;
+        }
         if (wParam == 'C' && latest) {
-            FinishEditor(true);
-            if (masking) {
-                copyAfterMask = true;
-                SetWindowTextW(window, L"DevezCapture · 개인정보를 가린 뒤 복사합니다…");
-            } else CopyPreview(window);
+            CopyShown(window);
             return 0;
         }
         break;
@@ -1482,14 +1753,14 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         if (!latest || !IsWindowEnabled(window)) return 0;
         if (masking) {
             saveAfterMask = true;
-            SetWindowTextW(window, L"DevezCapture · 개인정보를 가린 뒤 저장합니다…");
+            SetTitle(window, L"개인정보를 가린 뒤 저장합니다…");
             return 0;
         }
         const HWND editing = editor;
         const auto snapshot = ComposePreview();
         const HRESULT result = snapshot ? SavePngAs(window, *snapshot) : E_OUTOFMEMORY;
         if (window == preview && result != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
-            SetWindowTextW(window, SUCCEEDED(result) ? L"DevezCapture · PNG 저장됨" : L"DevezCapture · PNG 저장 실패");
+            SetTitle(window, SUCCEEDED(result) ? L"PNG 저장됨" : L"PNG 저장 실패");
         }
         if (editing && editing == editor && GetForegroundWindow() == window) SetFocus(editing);
         return 0;
@@ -1545,6 +1816,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         annotations.clear();
         history.clear();
+        tabs.clear();
+        activeTab = hotTab = -1;
         selected = -1;
         draft = {};
         draftGuide.Clear();
@@ -1629,26 +1902,28 @@ bool RegisterPreview(HINSTANCE instance) {
 bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instance) {
     if (!preview) {
         const auto bounds = PreviewBounds(anchor);
-        preview = CreateWindowExW(previewExStyle, previewClass, previewTitle, previewStyle,
+        preview = CreateWindowExW(previewExStyle, previewClass, nullptr, previewStyle,
                                   bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
                                   nullptr, nullptr, instance, nullptr);
         if (!preview) return false;
     }
-    FinishEditor(false);
-    FinishAdjustment(false);
-    annotations.clear();
-    history.clear();
+    StashActive(preview);
+    tabs.emplace_back();
+    // Past ten, the oldest capture (leftmost tab) is dropped.
+    if (tabs.size() > maxTabs) tabs.erase(tabs.begin());
+    activeTab = static_cast<int>(tabs.size()) - 1;
+    SwapActive();
     wheelNote = -1;
-    zoomView = {};
-    nextStamp = 1;
+    wheel = 0;
     selected = -1;
-    draft = {};
-    draftGuide.Clear();
-    if (GetCapture() == preview) ReleaseCapture();
     latest = std::move(image);
-    SetWindowTextW(preview, previewTitle);
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    swprintf_s(capturedAt, L"%04d-%02d-%02d %02d:%02d:%02d", now.wYear, now.wMonth, now.wDay,
+               now.wHour, now.wMinute, now.wSecond);
+    SetTitle(preview);
     StartMasking();
-    if (!masking) CopyImage(preview, false);
+    CopyImage(preview, false);  // replaced by the masked image once masking finishes
     ShowWindow(preview, IsIconic(preview) ? SW_RESTORE : SW_SHOW);
     KeepPreviewReachable(preview);
     // 포그라운드 잠금으로 SetForegroundWindow가 무시되면 창이 뒤에 남으므로 Z순서를 강제로 올리고 입력을 잠시 연결한다.

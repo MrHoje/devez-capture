@@ -155,6 +155,28 @@ void DrawStamp(HDC dc, RECT bounds, std::wstring_view number, COLORREF color) {
     SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
 }
 
+void FillTopRounded(HDC dc, RECT bounds, int radius, COLORREF color) {
+    if (!StartGraphics()) return;
+    POINT origin{};
+    SetViewportOrgEx(dc, 0, 0, &origin);
+    OffsetRect(&bounds, origin.x, origin.y);
+    {
+        Graphics graphics(dc);
+        graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
+        const float left = float(bounds.left), top = float(bounds.top), right = float(bounds.right);
+        const float bottom = float(bounds.bottom), d = float(radius * 2);
+        GraphicsPath shape;
+        shape.AddArc(left, top, d, d, 180, 90);
+        shape.AddArc(right - d, top, d, d, 270, 90);
+        shape.AddLine(right, bottom, left, bottom);
+        shape.CloseFigure();
+        const SolidBrush fill(Color(255, GetRValue(color), GetGValue(color), GetBValue(color)));
+        graphics.FillPath(&fill, &shape);
+    }
+    SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
+}
+
 void DrawControlIcon(HDC dc, RECT bounds, ControlIcon icon, bool hot, bool pressed, UINT dpi) {
     if (!StartGraphics()) return;
     Graphics graphics(dc);
