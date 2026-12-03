@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <!-- 사용자 폴더에 설치해 앱의 자동 업데이트(exe 교체)가 관리자 권한 없이 동작한다. UpgradeCode 는 바꾸지 않는다. -->
+  <Package Name="Devez Capture" Manufacturer="Devez" Version="$(var.Version)" UpgradeCode="8C2E4B17-3D6A-4F91-A5B8-62E0C9D14F73"
+           Scope="perUser" Language="1042" Codepage="949">
+    <SummaryInformation Codepage="949" />
+    <MajorUpgrade DowngradeErrorMessage="더 새 버전의 Devez Capture가 이미 설치되어 있습니다." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon" SourceFile="..\assets\DevezCapture.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <!-- 트레이에서 도는 앱은 WM_CLOSE 로 닫고, 끝내 안 닫히면 종료시킨다. -->
+    <util:CloseApplication Target="DevezCapture.exe" CloseMessage="yes" RebootPrompt="no" Timeout="3000" TerminateProcess="0" />
+
+    <CustomAction Id="LaunchApp" FileRef="AppExe" ExeCommand="" Execute="immediate" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="LaunchApp" After="InstallFinalize" Condition="NOT Installed" />
+    </InstallExecuteSequence>
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="LocalPrograms" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="DevezCapture" />
+      </Directory>
+    </StandardDirectory>
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="MainExe">
+        <File Id="AppExe" Source="$(var.AppDir)\DevezCapture.exe" />
+        <!-- 앱이 쓰는 것과 같은 자동 시작 값. MSI 가 갖고 있어야 제거할 때 함께 지워진다. -->
+        <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="DevezCapture"
+                       Type="string" Value="&quot;[#AppExe]&quot;" />
+      </Component>
+    </ComponentGroup>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut">
+        <Shortcut Id="AppShortcut" Name="Devez Capture" Target="[#AppExe]" WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKCU" Key="Software\Devez Capture" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

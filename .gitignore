@@ -1,2 +1,5 @@
 /build/
 /.local/
+/installer/bin/
+/installer/obj/
+/artifacts/
