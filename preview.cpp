@@ -1529,7 +1529,7 @@ void CombineTabs(HWND window, int left, int right) {
         return;
     }
     const auto sa = ImageSize(*a.image), sb = ImageSize(*b.image);
-    constexpr LONG line = 2;  // gray divider between the two images
+    constexpr LONG line = 3;  // divider between the two images, in the note color
     const LONG offset = sa.cx + line;
     const SIZE size{offset + sb.cx, std::max(sa.cy, sb.cy)};
     auto image = std::make_unique<Image>(size);
@@ -1542,7 +1542,7 @@ void CombineTabs(HWND window, int left, int right) {
     for (LONG y = 0; y < sa.cy; ++y) {
         std::copy_n(static_cast<const DWORD*>(a.image->pixels) + y * sa.cx, sa.cx, out + y * size.cx);
     }
-    for (LONG y = 0; y < size.cy; ++y) std::fill_n(out + y * size.cx + sa.cx, line, 0xFF808080);
+    for (LONG y = 0; y < size.cy; ++y) std::fill_n(out + y * size.cx + sa.cx, line, 0xFF000000 | GetRValue(red) << 16 | GetGValue(red) << 8 | GetBValue(red));
     for (LONG y = 0; y < sb.cy; ++y) {
         std::copy_n(static_cast<const DWORD*>(b.image->pixels) + y * sb.cx, sb.cx, out + y * size.cx + offset);
     }
