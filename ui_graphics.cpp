@@ -181,7 +181,7 @@ void DrawStamp(HDC dc, RECT bounds, std::wstring_view number, COLORREF color) {
     SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
 }
 
-void FillTopRounded(HDC dc, RECT bounds, int radius, COLORREF color) {
+void FillRounded(HDC dc, RECT bounds, int radius, COLORREF color, COLORREF border) {
     if (!StartGraphics()) return;
     POINT origin{};
     SetViewportOrgEx(dc, 0, 0, &origin);
@@ -189,16 +189,21 @@ void FillTopRounded(HDC dc, RECT bounds, int radius, COLORREF color) {
     {
         Graphics graphics(dc);
         graphics.SetSmoothingMode(SmoothingModeAntiAlias);
-        graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
-        const float left = float(bounds.left), top = float(bounds.top), right = float(bounds.right);
-        const float bottom = float(bounds.bottom), d = float(radius * 2);
+        // Inset half a pixel so the 1px border lands on whole pixels inside the bounds.
+        const float left = bounds.left + 0.5f, top = bounds.top + 0.5f, d = float(radius * 2);
+        const float right = bounds.right - 0.5f, bottom = bounds.bottom - 0.5f;
         GraphicsPath shape;
         shape.AddArc(left, top, d, d, 180, 90);
         shape.AddArc(right - d, top, d, d, 270, 90);
-        shape.AddLine(right, bottom, left, bottom);
+        shape.AddArc(right - d, bottom - d, d, d, 0, 90);
+        shape.AddArc(left, bottom - d, d, d, 90, 90);
         shape.CloseFigure();
         const SolidBrush fill(Color(255, GetRValue(color), GetGValue(color), GetBValue(color)));
         graphics.FillPath(&fill, &shape);
+        if (border != color) {
+            const Pen edge(Color(255, GetRValue(border), GetGValue(border), GetBValue(border)), 1.0f);
+            graphics.DrawPath(&edge, &shape);
+        }
     }
     SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
 }

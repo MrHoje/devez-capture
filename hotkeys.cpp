@@ -3,7 +3,6 @@
 
 #include <array>
 #include <commctrl.h>
-#include <string>
 
 namespace {
 constexpr wchar_t settingsKey[] = L"Software\\Devez Capture";
@@ -16,25 +15,6 @@ Chords chords{MAKEWORD(VK_F1, HOTKEYF_CONTROL | HOTKEYF_SHIFT),
               MAKEWORD(VK_F3, HOTKEYF_CONTROL | HOTKEYF_SHIFT)};
 std::array<bool, titles.size()> registered{};
 HWND settings;
-constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-constexpr wchar_t runValue[] = L"Devez Capture";
-
-bool AutoStartEnabled() {
-    return RegGetValueW(HKEY_CURRENT_USER, runKey, runValue, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
-}
-
-bool SetAutoStart(bool enable) {
-    if (!enable) {
-        const auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey, runValue);
-        return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
-    }
-    wchar_t path[MAX_PATH];
-    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
-    if (!length || length == MAX_PATH) return false;
-    const std::wstring command = L"\"" + std::wstring(path, length) + L"\"";
-    return RegSetKeyValueW(HKEY_CURRENT_USER, runKey, runValue, REG_SZ, command.c_str(),
-                           static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
-}
 
 constexpr bool ValidChord(WORD chord) {
     const BYTE key = LOBYTE(chord);
@@ -122,7 +102,6 @@ INT_PTR CALLBACK HotkeyDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM) 
             SendDlgItemMessageW(dialog, IDC_HOTKEY_FIRST + i, HKM_SETHOTKEY, chords[i], 0);
             SetWindowSubclass(GetDlgItem(dialog, IDC_HOTKEY_FIRST + i), HotkeyFieldProc, 1, 0);
         }
-        CheckDlgButton(dialog, IDC_AUTOSTART, AutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
         return TRUE;
     case WM_COMMAND:
         if (LOWORD(wParam) == IDOK) {
@@ -133,8 +112,6 @@ INT_PTR CALLBACK HotkeyDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM) 
             }
             if (const auto error = ApplyChords(GetWindow(dialog, GW_OWNER), next)) {
                 SetDlgItemTextW(dialog, IDC_HOTKEY_ERROR, error);
-            } else if (!SetAutoStart(IsDlgButtonChecked(dialog, IDC_AUTOSTART) == BST_CHECKED)) {
-                SetDlgItemTextW(dialog, IDC_HOTKEY_ERROR, L"자동 실행 설정을 저장하지 못했습니다.");
             } else {
                 EndDialog(dialog, IDOK);
             }

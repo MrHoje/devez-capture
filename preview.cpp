@@ -138,6 +138,7 @@ struct Tab {
     bool masking{};
     unsigned pendingMask{};
     std::wstring autoSavePath;
+    std::unique_ptr<Image> thumb;  // stays in the slot; SwapActive leaves it alone
 };
 constexpr size_t maxTabs = 10;
 std::vector<Tab> tabs;
@@ -317,17 +318,44 @@ static_assert(ScreenSize(2, 2160) == 4 && ScreenSize(40, 1440) == 53 && ScreenSi
 RECT TabStrip(HWND window) {
     RECT strip = CaptionRect(window);
     strip.top = strip.bottom;
-    strip.bottom += UiScale(window, 34);
+    strip.bottom += UiScale(window, 74);
     return strip;
 }
 
 // Widths stay fixed up to the full ten tabs so a tab never moves under the pointer as captures arrive.
 RECT TabRect(HWND window, int index) {
     const auto strip = TabStrip(window);
-    const LONG inset = UiScale(window, 6);
-    const LONG width = std::min<LONG>(UiScale(window, 110), (strip.right - strip.left - 2 * inset) / static_cast<LONG>(maxTabs));
-    const LONG left = strip.left + inset + index * width;
-    return {left, strip.top + inset, left + width, strip.bottom};
+    const LONG inset = UiScale(window, 6), gap = UiScale(window, 4);
+    const LONG step = std::min<LONG>(UiScale(window, 94) + gap, (strip.right - strip.left - 2 * inset) / static_cast<LONG>(maxTabs));
+    const LONG left = strip.left + inset + index * step;
+    return {left, strip.top + inset, left + std::max(1L, step - gap), strip.bottom - inset};
+}
+
+// The thumbnail box inside a tab; the time sits below it.
+RECT ThumbBox(HWND window, RECT tab) {
+    const LONG pad = UiScale(window, 4);
+    return {tab.left + pad, tab.top + pad, tab.right - pad, tab.top + pad + UiScale(window, 42)};
+}
+
+// Shrunk once per capture so painting the strip only copies a few small bitmaps.
+std::unique_ptr<Image> MakeThumb(HWND window, const Image& source) {
+    const auto fit = geometry::FitImage(ImageSize(source), {0, 0, UiScale(window, 86), UiScale(window, 42)});
+    auto thumb = std::make_unique<Image>(SIZE{fit.right - fit.left, fit.bottom - fit.top});
+    if (!thumb->bitmap) return {};
+    HDC from = CreateCompatibleDC(nullptr), to = CreateCompatibleDC(nullptr);
+    if (from && to) {
+        const auto oldFrom = SelectObject(from, source.bitmap);
+        const auto oldTo = SelectObject(to, thumb->bitmap);
+        SetStretchBltMode(to, HALFTONE);
+        SetBrushOrgEx(to, 0, 0, nullptr);
+        const auto size = ImageSize(source);
+        StretchBlt(to, 0, 0, fit.right - fit.left, fit.bottom - fit.top, from, 0, 0, size.cx, size.cy, SRCCOPY);
+        SelectObject(from, oldFrom);
+        SelectObject(to, oldTo);
+    }
+    if (from) DeleteDC(from);
+    if (to) DeleteDC(to);
+    return thumb;
 }
 
 int TabAt(HWND window, POINT point) {
@@ -338,38 +366,80 @@ int TabAt(HWND window, POINT point) {
     return -1;
 }
 
+constexpr COLORREF stripColor = RGB(243, 243, 243);  // same gray as the title bar so both read as one header
+RECT Viewport(HWND window);
+
+// The tab a drop would combine the dragged one into: the tab under the pointer, or the shown one over the image.
+int DropTarget(HWND window) {
+    if (!tabDragging) return -1;
+    int target = TabAt(window, tabCursor);
+    const auto viewport = Viewport(window);
+    if (target < 0 && PtInRect(&viewport, tabCursor)) target = activeTab;
+    return target == pressedTab ? -1 : target;
+}
+
+// One tab card: rounded fill, the capture's thumbnail and its time. Shared by the strip and the drag ghost.
+void DrawTabFace(HDC dc, HWND window, RECT bounds, int index, COLORREF fill, COLORREF border, HFONT font) {
+    if (fill != stripColor || border != fill) FillRounded(dc, bounds, UiScale(window, 6), fill, border);
+    const auto box = ThumbBox(window, bounds);
+    if (const auto* thumb = tabs[index].thumb.get()) {
+        // Fitted again at paint time so a DPI change after the capture still lands in the box.
+        const auto size = ImageSize(*thumb);
+        const auto at = geometry::FitImage(size, box);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, nullptr);
+        StretchDIBits(dc, at.left, at.top, at.right - at.left, at.bottom - at.top, 0, 0, size.cx, size.cy,
+                      thumb->pixels, &thumb->info, DIB_RGB_COLORS, SRCCOPY);
+        RECT edge = at;
+        InflateRect(&edge, 1, 1);
+        SetDCBrushColor(dc, RGB(200, 200, 200));
+        FrameRect(dc, &edge, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    }
+    const bool active = index == activeTab;
+    if (font) SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, active ? RGB(27, 27, 27) : RGB(92, 92, 92));
+    // Only the time part of "YYYY-MM-DD HH:MM:SS"; the title shows the full date.
+    const wchar_t* time = (active ? capturedAt : tabs[index].capturedAt) + 11;
+    RECT label{bounds.left, box.bottom + UiScale(window, 3), bounds.right, bounds.bottom};
+    DrawTextW(dc, time, -1, &label, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
 void PaintTabs(HDC dc, HWND window, RECT dirty) {
     const auto strip = TabStrip(window);
     RECT part{};
     if (!IntersectRect(&part, &strip, &dirty)) return;
     const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-    // Same gray as the title bar so the two read as one header.
-    SetDCBrushColor(dc, RGB(243, 243, 243));
+    SetDCBrushColor(dc, stripColor);
     FillRect(dc, &part, brush);
-    const LONG fontHeight = UiScale(window, 12);
+    RECT line{strip.left, strip.bottom - 1, strip.right, strip.bottom};
+    SetDCBrushColor(dc, RGB(220, 220, 220));
+    FillRect(dc, &line, brush);
+    const LONG fontHeight = UiScale(window, 11);
     HFONT regular = AppFont(fontHeight, CLEARTYPE_QUALITY);
     HFONT bold = CreateFontW(-fontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard");
     const auto originalFont = regular ? SelectObject(dc, regular) : nullptr;
-    SetBkMode(dc, TRANSPARENT);
-    const int radius = UiScale(window, 8);
-    const LONG gap = UiScale(window, 8);
+    const int target = DropTarget(window);
     for (int i = 0; i < static_cast<int>(tabs.size()); ++i) {
-        auto bounds = TabRect(window, i);
+        const auto bounds = TabRect(window, i);
         const bool active = i == activeTab;
-        // The shown tab takes the image area's color so it reads as joined to the capture below.
-        if (active || i == hotTab) FillTopRounded(dc, bounds, radius, active ? emptyArea : RGB(233, 233, 233));
-        // Dividers only between two plain tabs; a filled tab is its own edge.
-        if (i > 0 && !active && i - 1 != activeTab && i != hotTab && i - 1 != hotTab) {
-            RECT divider{bounds.left, bounds.top + gap, bounds.left + 1, bounds.bottom - gap};
-            SetDCBrushColor(dc, RGB(208, 208, 208));
-            FillRect(dc, &divider, brush);
+        // While a tab is dragged, the tab it would join turns pale blue; the dragged one stays as a faded slot.
+        const COLORREF fill = i == target ? RGB(229, 241, 251) : active ? RGB(255, 255, 255) : i == hotTab ? RGB(233, 233, 233) : stripColor;
+        const COLORREF border = i == target || active ? selectionFrame : fill;
+        DrawTabFace(dc, window, bounds, i, fill, border, active && bold ? bold : regular);
+        if (tabDragging && i == pressedTab) {
+            // Wash the source tab out so the ghost reads as the one being moved.
+            PaintBitmap wash;
+            const LONG width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+            if (wash.Create(dc, width, height)) {
+                RECT local{0, 0, width, height};
+                SetDCBrushColor(wash.dc, stripColor);
+                FillRect(wash.dc, &local, brush);
+                const BLENDFUNCTION blend{AC_SRC_OVER, 0, 170, 0};
+                GdiAlphaBlend(dc, bounds.left, bounds.top, width, height, wash.dc, 0, 0, width, height, blend);
+            }
         }
-        if (regular && bold) SelectObject(dc, active ? bold : regular);
-        SetTextColor(dc, active ? RGB(27, 27, 27) : RGB(92, 92, 92));
-        // Only the time part of "YYYY-MM-DD HH:MM:SS"; the title shows the full date.
-        const wchar_t* time = (active ? capturedAt : tabs[i].capturedAt) + 11;
-        DrawTextW(dc, time, -1, &bounds, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     if (regular) {
         SelectObject(dc, originalFont);
@@ -1315,35 +1385,44 @@ void DrawDraft(HDC dc, HWND window) {
 }
 
 // The dragged tab follows the pointer, keeping the spot where it was grabbed.
+// The ghost's card plus room below and right for its shadow; it keeps the spot where the tab was grabbed.
 RECT TabGhost(HWND window) {
     auto bounds = TabRect(window, pressedTab);
     OffsetRect(&bounds, tabCursor.x - tabPress.x, tabCursor.y - tabPress.y);
+    bounds.right += UiScale(window, 3);
+    bounds.bottom += UiScale(window, 3);
     return bounds;
 }
 
 void DrawTabGhost(HDC dc, HWND window) {
     if (!tabDragging) return;
+    // Over the image, a frame shows the drop joins the shown capture.
+    if (TabAt(window, tabCursor) < 0 && DropTarget(window) >= 0) {
+        auto frame = Viewport(window);
+        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc, selectionFrame);
+        for (int i = 0; i < UiScale(window, 2); ++i, InflateRect(&frame, -1, -1)) FrameRect(dc, &frame, brush);
+    }
     const auto bounds = TabGhost(window);
     const LONG width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
     PaintBitmap ghost;
     if (!ghost.Create(dc, width, height)) return;
-    RECT local{0, 0, width, height};
-    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-    SetDCBrushColor(ghost.dc, RGB(255, 255, 255));
-    FillRect(ghost.dc, &local, brush);
-    SetDCBrushColor(ghost.dc, RGB(160, 160, 160));
-    FrameRect(ghost.dc, &local, brush);
-    HFONT font = AppFont(UiScale(window, 12), CLEARTYPE_QUALITY);
+    // Starting from what is underneath keeps the rounded corners and shadow edges clean after the blend.
+    BitBlt(ghost.dc, 0, 0, width, height, dc, bounds.left, bounds.top, SRCCOPY);
+    const LONG lift = UiScale(window, 3);
+    RECT card{0, 0, width - lift, height - lift};
+    RECT shadow = card;
+    OffsetRect(&shadow, lift, lift);
+    FillRounded(ghost.dc, shadow, UiScale(window, 6), RGB(190, 190, 190), RGB(190, 190, 190));
+    HFONT font = CreateFontW(-UiScale(window, 11), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard");
     const auto original = font ? SelectObject(ghost.dc, font) : nullptr;
-    SetBkMode(ghost.dc, TRANSPARENT);
-    SetTextColor(ghost.dc, RGB(27, 27, 27));
-    const wchar_t* time = (pressedTab == activeTab ? capturedAt : tabs[pressedTab].capturedAt) + 11;
-    DrawTextW(ghost.dc, time, -1, &local, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    DrawTabFace(ghost.dc, window, card, pressedTab, RGB(255, 255, 255), selectionFrame, font);
     if (font) {
         SelectObject(ghost.dc, original);
         DeleteObject(font);
     }
-    const BLENDFUNCTION blend{AC_SRC_OVER, 0, 200, 0};
+    const BLENDFUNCTION blend{AC_SRC_OVER, 0, 225, 0};
     GdiAlphaBlend(dc, bounds.left, bounds.top, width, height, ghost.dc, 0, 0, width, height, blend);
 }
 
@@ -1452,6 +1531,7 @@ void CombineTabs(HWND window, int left, int right) {
         std::copy_n(static_cast<const DWORD*>(b.image->pixels) + y * sb.cx, sb.cx, out + y * size.cx + offset);
     }
     Tab merged;
+    merged.thumb = MakeThumb(window, *image);
     merged.image = std::move(image);
     merged.annotations = a.annotations;
     for (auto note : b.annotations) {
@@ -1673,15 +1753,18 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         SetHotTab(window, panning || adjustment.index >= 0 || draft.tool != Tool::None
                               ? -1 : TabAt(window, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}));
         if (pressedTab >= 0) {
+            const bool started = !tabDragging;
             if (std::abs(GET_X_LPARAM(lParam) - tabPress.x) > GetSystemMetrics(SM_CXDRAG) ||
                 std::abs(GET_Y_LPARAM(lParam) - tabPress.y) > GetSystemMetrics(SM_CYDRAG)) tabDragging = true;
             if (tabDragging) {
                 SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                const int before = started ? -2 : DropTarget(window);
                 RECT dirty = TabGhost(window);
                 tabCursor = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                 const auto moved = TabGhost(window);
                 UnionRect(&dirty, &dirty, &moved);
-                InvalidateRect(window, &dirty, FALSE);
+                // A new drop target or the first move repaints the highlights; otherwise only the ghost's path.
+                InvalidateRect(window, before != DropTarget(window) ? nullptr : &dirty, FALSE);
             }
         } else if (panning) {
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -2135,6 +2218,7 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
     wheel = 0;
     selected = -1;
     latest = std::move(image);
+    tabs[activeTab].thumb = MakeThumb(preview, *latest);
     SYSTEMTIME now{};
     GetLocalTime(&now);
     swprintf_s(capturedAt, L"%04d-%02d-%02d %02d:%02d:%02d", now.wYear, now.wMonth, now.wDay,

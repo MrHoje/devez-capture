@@ -32,6 +32,9 @@ constexpr UINT maskCommand = 10;
 constexpr UINT textCommand = 11;  // 11, 12, 13: textKeys order
 constexpr UINT updateCommand = 14;
 constexpr UINT autoSaveCommand = 15;
+constexpr UINT autoStartCommand = 16;
+constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t runValue[] = L"Devez Capture";
 constexpr UINT updateChecked = WM_APP + 6;
 constexpr UINT updateInstalled = WM_APP + 7;
 constexpr UINT_PTR updateTimer = 1;
@@ -221,6 +224,10 @@ BOOL CALLBACK FindTarget(HWND window, LPARAM parameter) {
     RECT frame{};
     if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))) &&
         !IsRectEmpty(&frame)) bounds = frame;
+    // Maximized custom-frame apps (Electron etc.) still hang their resize border past the monitor edge.
+    MONITORINFO monitor{sizeof(monitor)};
+    if (IsZoomed(window) && GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
+        IntersectRect(&bounds, &bounds, &monitor.rcWork);
     if (!PtInRect(&bounds, target.point)) return TRUE;
     target.window = window;
     target.bounds = bounds;
@@ -514,6 +521,23 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
     return FALSE;
 }
 
+bool AutoStartEnabled() {
+    return RegGetValueW(HKEY_CURRENT_USER, runKey, runValue, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+}
+
+bool SetAutoStart(bool enable) {
+    if (!enable) {
+        const auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey, runValue);
+        return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
+    }
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!length || length == MAX_PATH) return false;
+    const std::wstring command = L"\"" + std::wstring(path, length) + L"\"";
+    return RegSetKeyValueW(HKEY_CURRENT_USER, runKey, runValue, REG_SZ, command.c_str(),
+                           static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
 void TrayMenu(POINT point) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
@@ -532,6 +556,7 @@ void TrayMenu(POINT point) {
     AppendMenuW(menu, MF_STRING | (AutoMaskEnabled() ? MF_CHECKED : MF_UNCHECKED), maskCommand, L"개인정보 자동 가림");
     AppendMenuW(menu, MF_STRING | (AutoSaveEnabled() ? MF_CHECKED : MF_UNCHECKED), autoSaveCommand, L"이미지 바로 저장…");
     AppendMenuW(menu, MF_STRING, settingsCommand, L"단축키 설정…");
+    AppendMenuW(menu, MF_STRING | (AutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), autoStartCommand, L"Windows 시작 시 자동 실행");
     AppendMenuW(menu, MF_STRING, helpCommand, L"도움말");
     const std::wstring update = pendingUpdate ? L"v" + pendingUpdate->version + L" 업데이트 설치"
                                               : L"업데이트 확인 (현재 v" APP_VERSION L")";
@@ -557,6 +582,8 @@ void TrayMenu(POINT point) {
         SetAutoMask(!AutoMaskEnabled());
     } else if (command == autoSaveCommand) {
         SetAutoSave(host, !AutoSaveEnabled());
+    } else if (command == autoStartCommand) {
+        if (!SetAutoStart(!AutoStartEnabled())) Notify(L"자동 실행 설정을 저장하지 못했습니다.");
     } else if (command >= textCommand && command < textCommand + textKeys.size()) {
         SetTextKey(textKeys[command - textCommand].first);
     } else if (command == colorCommand) {
