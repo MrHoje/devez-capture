@@ -3,7 +3,7 @@
 #include <windows.h>
 #include <string_view>
 
-enum class ControlIcon { Minimize, Maximize, Restore, Close };
+enum class ControlIcon { Minimize, Maximize, Restore, Close, Settings, Update };
 struct Image;
 
 void LoadAppFont(HINSTANCE instance);

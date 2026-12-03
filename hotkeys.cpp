@@ -10,9 +10,9 @@ constexpr wchar_t hotkeyKey[] = L"CaptureHotkeys";
 constexpr BYTE modifierMask = HOTKEYF_CONTROL | HOTKEYF_SHIFT | HOTKEYF_ALT;
 constexpr auto titles = std::array{L"전체 화면 캡처", L"영역 캡처", L"창 캡처"};
 using Chords = std::array<WORD, titles.size()>;
-Chords chords{MAKEWORD(VK_F9, HOTKEYF_CONTROL | HOTKEYF_SHIFT),
-              MAKEWORD(VK_F10, HOTKEYF_CONTROL | HOTKEYF_SHIFT),
-              MAKEWORD(VK_F11, HOTKEYF_CONTROL | HOTKEYF_SHIFT)};
+Chords chords{MAKEWORD(VK_F1, HOTKEYF_CONTROL | HOTKEYF_SHIFT),
+              MAKEWORD(VK_F2, HOTKEYF_CONTROL | HOTKEYF_SHIFT),
+              MAKEWORD(VK_F3, HOTKEYF_CONTROL | HOTKEYF_SHIFT)};
 std::array<bool, titles.size()> registered{};
 HWND settings;
 

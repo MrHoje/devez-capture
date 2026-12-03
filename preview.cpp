@@ -38,6 +38,8 @@ constexpr COLORREF red = RGB(255, 0, 0);
 constexpr UINT_PTR minimizeButton = 20;
 constexpr UINT_PTR maximizeButton = 21;
 constexpr UINT_PTR closeButton = 22;
+constexpr UINT_PTR settingsButton = 23;
+constexpr UINT_PTR updateButton = 24;
 constexpr wchar_t strokeKey[] = L"BorderThickness";
 constexpr wchar_t fontKey[] = L"TextSize";
 constexpr wchar_t stampKey[] = L"StampSize";
@@ -166,6 +168,9 @@ HFONT editorFont;
 RECT savedBounds;
 std::array<HWND, 3> captionButtons{};  // minimize, maximize, close
 constexpr int captionCount = 3;
+std::array<HWND, 2> toolButtons{};  // update, settings: left of the caption buttons past a divider
+bool updateAvailable;
+constexpr int updateWidth = 88;  // icon plus the "업데이트" label
 // Resize handles clockwise from the top-left corner, as the side each one pulls.
 constexpr std::array<POINT, 8> handleSides{{{-1, -1}, {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}}};
 struct Adjustment {
@@ -210,6 +215,16 @@ HWND MakeControl(HWND owner, UINT_PTR id, const wchar_t* label) {
     return control;
 }
 
+// Left edge of the divider between the tool buttons and the caption buttons.
+LONG DividerLeft(HWND window) {
+    return CaptionRect(window).right - captionCount * UiScale(window, 40) - UiScale(window, 9);
+}
+
+// Left edge of everything on the right of the title bar; the title and the drag area stop here.
+LONG ControlsLeft(HWND window) {
+    return DividerLeft(window) - UiScale(window, 40) - (updateAvailable ? UiScale(window, updateWidth) : 0);
+}
+
 void PositionCaptionButtons(HWND window) {
     const auto top = CaptionRect(window);
     const int width = UiScale(window, 40);
@@ -217,6 +232,12 @@ void PositionCaptionButtons(HWND window) {
         if (captionButtons[i]) SetWindowPos(captionButtons[i], nullptr, top.right - (captionCount - i) * width,
                                             0, width, top.bottom, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
+    const LONG divider = DividerLeft(window);
+    if (toolButtons[1]) SetWindowPos(toolButtons[1], nullptr, divider - width, 0, width, top.bottom,
+                                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    const int update = UiScale(window, updateWidth);
+    if (toolButtons[0]) SetWindowPos(toolButtons[0], nullptr, divider - width - update, 0, update, top.bottom,
+                                     SWP_NOZORDER | SWP_NOACTIVATE | (updateAvailable ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     if (captionButtons[1]) SetWindowTextW(captionButtons[1], IsZoomed(window) ? L"이전 크기로" : L"최대화");
 }
 
@@ -226,8 +247,13 @@ void PaintTitleBar(HDC dc, HWND window, RECT dirty) {
     if (!IntersectRect(&part, &title, &dirty)) return;
     SetDCBrushColor(dc, RGB(243, 243, 243));
     FillRect(dc, &part, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    const LONG dividerX = DividerLeft(window) + UiScale(window, 4);
+    const LONG dividerHalf = UiScale(window, 8);
+    const RECT divider{dividerX, title.bottom / 2 - dividerHalf, dividerX + std::max(1, UiScale(window, 1)), title.bottom / 2 + dividerHalf};
+    SetDCBrushColor(dc, RGB(204, 204, 204));
+    FillRect(dc, &divider, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     title.left = UiScale(window, 12);
-    title.right -= captionCount * UiScale(window, 40) + UiScale(window, 8);
+    title.right = ControlsLeft(window) - UiScale(window, 8);
     if (IsRectEmpty(&title)) return;
     if (HFONT font = AppFont(UiScale(window, 13), CLEARTYPE_QUALITY)) {
         const auto original = SelectObject(dc, font);
@@ -1359,6 +1385,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         captionButtons = {MakeControl(window, minimizeButton, L"최소화"),
                           MakeControl(window, maximizeButton, L"최대화"),
                           MakeControl(window, closeButton, L"닫기")};
+        toolButtons = {MakeControl(window, updateButton, L"업데이트"), MakeControl(window, settingsButton, L"설정")};
         {
             // The client covers the whole frame, so DWM must draw the Windows 11 corners, border and shadow
             // (the shadow comes from the one-pixel extended frame set in WM_SIZE).
@@ -1400,7 +1427,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             if (left) return HTLEFT;
             if (right) return HTRIGHT;
         }
-        if (point.y < CaptionRect(window).bottom && point.x < client.right - captionCount * UiScale(window, 40)) return HTCAPTION;
+        if (point.y < CaptionRect(window).bottom && point.x < ControlsLeft(window)) return HTCAPTION;
         return HTCLIENT;
     }
     case WM_SETTEXT: {
@@ -1417,6 +1444,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         const bool hot = GetCursorPos(&cursor) && PtInRect(&bounds, cursor);
         auto icon = item.CtlID == minimizeButton ? ControlIcon::Minimize :
                           item.CtlID == closeButton ? ControlIcon::Close :
+                          item.CtlID == settingsButton ? ControlIcon::Settings :
+                          item.CtlID == updateButton ? ControlIcon::Update :
                           IsZoomed(window) ? ControlIcon::Restore : ControlIcon::Maximize;
         DrawControlIcon(item.hDC, item.rcItem, icon, hot, (item.itemState & ODS_SELECTED) != 0, GetDpiForWindow(window));
         return TRUE;
@@ -1430,6 +1459,13 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                 SetFocus(window);
                 return 0;
             case closeButton: ShowWindow(window, SW_HIDE); return 0;  // keep the capture; reopen from the tray menu
+            case settingsButton: {
+                RECT button{};
+                GetWindowRect(reinterpret_cast<HWND>(lParam), &button);
+                ShowAppMenu({button.left, button.bottom});
+                return 0;
+            }
+            case updateButton: StartUpdate(window); return 0;
             }
         }
         break;
@@ -1822,10 +1858,19 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         draft = {};
         draftGuide.Clear();
         captionButtons = {};
+        toolButtons = {};
         return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
+}
+
+void SetUpdateAvailable(bool available) {
+    updateAvailable = available;
+    if (!preview) return;
+    PositionCaptionButtons(preview);
+    const auto title = CaptionRect(preview);
+    InvalidateRect(preview, &title, FALSE);
 }
 
 void ChooseAnnotationColor(HWND owner) {

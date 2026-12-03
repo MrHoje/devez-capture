@@ -177,7 +177,57 @@ void FillTopRounded(HDC dc, RECT bounds, int radius, COLORREF color) {
     SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
 }
 
+// Windows 11 ships Segoe Fluent Icons; Windows 10 has the same glyph codes in Segoe MDL2 Assets.
+static const wchar_t* IconFace() {
+    LOGFONTW query{};
+    query.lfCharSet = DEFAULT_CHARSET;
+    wcscpy_s(query.lfFaceName, L"Segoe Fluent Icons");
+    bool found = false;
+    HDC screen = GetDC(nullptr);
+    EnumFontFamiliesExW(screen, &query, [](const LOGFONTW*, const TEXTMETRICW*, DWORD, LPARAM seen) {
+        *reinterpret_cast<bool*>(seen) = true;
+        return 0;
+    }, reinterpret_cast<LPARAM>(&found), 0);
+    ReleaseDC(nullptr, screen);
+    return found ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
+}
+
 void DrawControlIcon(HDC dc, RECT bounds, ControlIcon icon, bool hot, bool pressed, UINT dpi) {
+    if (icon == ControlIcon::Settings || icon == ControlIcon::Update) {
+        SetDCBrushColor(dc, pressed ? RGB(218, 218, 218) : hot ? RGB(229, 229, 229) : RGB(243, 243, 243));
+        FillRect(dc, &bounds, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        static const wchar_t* face = IconFace();
+        if (HFONT font = CreateFontW(-MulDiv(15, dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                     OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, face)) {
+            const auto original = SelectObject(dc, font);
+            SetBkMode(dc, TRANSPARENT);
+            // The update glyph takes the accent color so a waiting release stands out.
+            SetTextColor(dc, icon == ControlIcon::Update ? RGB(0, 103, 192) : RGB(27, 27, 27));
+            const wchar_t glyph = icon == ControlIcon::Update ? 0xE896 : 0xE713;  // Download, Settings
+            if (icon == ControlIcon::Settings) {
+                DrawTextW(dc, &glyph, 1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+            } else if (HFONT text = AppFont(MulDiv(13, dpi, 96), CLEARTYPE_QUALITY)) {
+                // Icon and label centered together as one group.
+                constexpr std::wstring_view label = L"업데이트";
+                const int gap = MulDiv(6, dpi, 96);
+                SIZE mark{}, words{};
+                GetTextExtentPoint32W(dc, &glyph, 1, &mark);
+                SelectObject(dc, text);
+                GetTextExtentPoint32W(dc, label.data(), static_cast<int>(label.size()), &words);
+                RECT part = bounds;
+                part.left += (bounds.right - bounds.left - mark.cx - gap - words.cx) / 2;
+                SelectObject(dc, font);
+                DrawTextW(dc, &glyph, 1, &part, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                part.left += mark.cx + gap;
+                SelectObject(dc, text);
+                DrawTextW(dc, label.data(), static_cast<int>(label.size()), &part, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                DeleteObject(text);
+            }
+            SelectObject(dc, original);
+            DeleteObject(font);
+        }
+        return;
+    }
     if (!StartGraphics()) return;
     Graphics graphics(dc);
     graphics.SetSmoothingMode(SmoothingModeAntiAlias);

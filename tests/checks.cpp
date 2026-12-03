@@ -3,6 +3,7 @@
 #include "mask.h"
 #include "resource.h"
 #include "ui_graphics.h"
+#include "update.h"
 
 #include <array>
 #include <cstdio>
@@ -180,11 +181,21 @@ void CheckMasking() {
     Check(found->size() == 1 && (*found)[0].left >= 180 && (*found)[0].left <= 210 && (*found)[0].right >= 320,
           "OCR covers the rendered phone number and not its label");
 }
+
+void CheckUpdateJson() {
+    const std::wstring json = LR"({"version": "1.2.10","url":"https://x/a.exe","notes":"한 \"a\"\nb"})";
+    Check(JsonString(json, L"version") == L"1.2.10", "version.json version field");
+    Check(JsonString(json, L"notes") == L"한 \"a\"\nb", "version.json notes escapes");
+    Check(JsonString(json, L"sha256").empty(), "missing field reads empty");
+    Check(NewerVersion(L"1.2.10", L"1.2.9") && !NewerVersion(L"1.2.9", L"1.2.10") && !NewerVersion(L"1.0.0", L"1.0.0"),
+          "versions compare numerically");
+}
 }
 
 int main() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CheckGeometry();
+    CheckUpdateJson();
     LoadAppFont(GetModuleHandleW(nullptr));
     CheckPngAndIcon();
     CheckStampInk();

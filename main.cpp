@@ -4,6 +4,8 @@
 #include "geometry.h"
 #include "ui_graphics.h"
 #include "resource.h"
+#include "update.h"
+#include "version.h"
 
 #include <algorithm>
 #include <array>
@@ -19,7 +21,8 @@ constexpr wchar_t appName[] = L"Devez Capture";
 constexpr wchar_t hostClass[] = L"DevezCapture.Host";
 constexpr wchar_t selectorClass[] = L"DevezCapture.Selector";
 constexpr UINT trayMessage = WM_APP + 1;
-constexpr UINT windowReady = WM_APP + 2;
+constexpr wchar_t frozenClass[] = L"DevezCapture.Frozen";
+constexpr int escapeHotkey = VK_ESCAPE;  // capture chords always carry a modifier, so their ids never equal this
 constexpr UINT quitCommand = 4;
 constexpr UINT settingsCommand = 5;
 constexpr UINT helpCommand = 6;
@@ -27,6 +30,10 @@ constexpr UINT colorCommand = 7;
 constexpr UINT previewCommand = 8;
 constexpr UINT maskCommand = 10;
 constexpr UINT textCommand = 11;  // 11, 12, 13: textKeys order
+constexpr UINT updateCommand = 14;
+constexpr UINT updateChecked = WM_APP + 6;
+constexpr UINT updateInstalled = WM_APP + 7;
+constexpr UINT_PTR updateTimer = 1;
 constexpr COLORREF selectionClear = RGB(255, 0, 255);
 constexpr LONG selectionStroke = 2;
 constexpr LONG highlightStroke = 3;
@@ -47,12 +54,14 @@ RECT outline;
 DragOutline selectionGuide;
 DragOutline selectionShade;
 POINT dragStart;
-POINT windowAnchor;
 bool dragging;
 bool paintSelection;
 bool previewWasVisible;
-std::future<std::unique_ptr<Image>> windowImage;
-std::unique_ptr<Image> backdrop;  // screen before the window selector, for a contrasting highlight
+std::unique_ptr<Image> backdrop;  // screen frozen when capture mode starts; selections are cut from it
+HWND frozenView;                  // shows the backdrop under the selector so the screen stops changing
+std::unique_ptr<UpdateInfo> pendingUpdate;  // newer release found by the last check
+bool manualCheck;
+bool installing;
 
 RECT VirtualDesktop() {
     const LONG x = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -144,19 +153,51 @@ void CloseSelector() {
     selectionGuide.Clear();
     selectionShade.Clear();
     if (window) DestroyWindow(window);
+    if (frozenView) DestroyWindow(std::exchange(frozenView, nullptr));
+    UnregisterHotKey(host, escapeHotkey);
 }
 
-struct WindowJob {
-    HWND target;
-    HWND receiver;
-    std::promise<std::unique_ptr<Image>> result;
-};
+// Copies bounds (screen coordinates) out of the frozen screen.
+std::unique_ptr<Image> CropBackdrop(RECT bounds) {
+    IntersectRect(&bounds, &bounds, &selectionDesktop);
+    if (!backdrop || IsRectEmpty(&bounds)) return {};
+    const SIZE size{bounds.right - bounds.left, bounds.bottom - bounds.top};
+    auto image = std::make_unique<Image>(size);
+    if (!image->bitmap) return {};
+    bool copied = false;
+    HDC from = CreateCompatibleDC(nullptr);
+    HDC to = CreateCompatibleDC(nullptr);
+    if (from && to) {
+        const auto oldFrom = SelectObject(from, backdrop->bitmap);
+        const auto oldTo = SelectObject(to, image->bitmap);
+        copied = oldFrom && oldTo && BitBlt(to, 0, 0, size.cx, size.cy, from, bounds.left - selectionDesktop.left,
+                                            bounds.top - selectionDesktop.top, SRCCOPY);
+        GdiFlush();
+        if (oldFrom) SelectObject(from, oldFrom);
+        if (oldTo) SelectObject(to, oldTo);
+    }
+    if (from) DeleteDC(from);
+    if (to) DeleteDC(to);
+    if (!copied) return {};
+    return image;
+}
 
-DWORD WINAPI CaptureWindowTask(void* parameter) {
-    std::unique_ptr<WindowJob> job(static_cast<WindowJob*>(parameter));
-    job->result.set_value(CaptureWindow(job->target));
-    PostMessageW(job->receiver, windowReady, 0, 0);
-    return 0;
+LRESULT CALLBACK FrozenProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_PAINT) {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(window, &paint);
+        if (HDC source = backdrop ? CreateCompatibleDC(dc) : nullptr) {
+            const auto old = SelectObject(source, backdrop->bitmap);
+            const RECT& r = paint.rcPaint;
+            BitBlt(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, source, r.left, r.top, SRCCOPY);
+            SelectObject(source, old);
+            DeleteDC(source);
+        }
+        EndPaint(window, &paint);
+        return 0;
+    }
+    if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    return DefWindowProcW(window, message, wParam, lParam);
 }
 
 struct WindowTarget {
@@ -168,7 +209,7 @@ struct WindowTarget {
 
 BOOL CALLBACK FindTarget(HWND window, LPARAM parameter) {
     auto& target = *reinterpret_cast<WindowTarget*>(parameter);
-    if (window == selector || window == GetShellWindow() || window == GetDesktopWindow() ||
+    if (window == selector || window == frozenView || window == GetShellWindow() || window == GetDesktopWindow() ||
         !IsWindowVisible(window) || IsIconic(window)) return TRUE;
     RECT bounds{};
     if (!GetWindowRect(window, &bounds) || !PtInRect(&bounds, target.point)) return TRUE;
@@ -210,22 +251,6 @@ WindowTarget TargetAt(POINT point) {
         target.part = true;
     }
     return target;
-}
-
-void CaptureAt(HWND target, POINT point) {
-    if (!target) {
-        ShowResult({}, point);
-        return;
-    }
-
-    auto* job = new WindowJob{target, host, {}};
-    windowAnchor = point;
-    windowImage = job->result.get_future();
-    if (!QueueUserWorkItem(CaptureWindowTask, job, WT_EXECUTELONGFUNCTION)) {
-        windowImage = {};
-        delete job;
-        ShowResult({}, point);
-    }
 }
 
 // One color for the whole ring: red over a light backdrop, cyan over a dark one.
@@ -337,20 +362,15 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         POINT screen = local;
         ClientToScreen(window, &screen);
         if (selectionMode == Mode::Window) {
-            const auto target = TargetAt(screen);
+            auto image = CropBackdrop(TargetAt(screen).bounds);
             CloseSelector();
-            if (target.part) {
-                DwmFlush();
-                ShowResult(CaptureDesktop(target.bounds), screen);
-            } else {
-                CaptureAt(target.window, screen);
-            }
+            ShowResult(std::move(image), screen);
         } else if (dragging) {
             const auto bounds = geometry::DesktopSelection(selectionDesktop, dragStart, local);
+            auto image = IsRectEmpty(&bounds) ? nullptr : CropBackdrop(bounds);
             CloseSelector();
             if (!IsRectEmpty(&bounds)) {
-                DwmFlush();
-                ShowResult(CaptureDesktop(bounds), screen);
+                ShowResult(std::move(image), screen);
             } else {
                 RestorePreview();
             }
@@ -365,7 +385,9 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
     case WM_CANCELMODE:
         if (window == selector) {
             CloseSelector();
-            RestorePreview();
+            // A capture cancelled with Esc or right-click leaves the preview closed instead of bringing it back.
+            if (preview) ShowWindow(preview, SW_HIDE);
+            CloakPreview(FALSE);
         }
         return 0;
     case WM_CAPTURECHANGED:
@@ -379,7 +401,6 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
 }
 
 void BeginCapture(Mode mode) {
-    windowImage = {};
     const bool hadVisibleWindow = selector || (preview && IsWindowVisible(preview));
     // A preview hidden with X must stay hidden when this capture is cancelled.
     if (!selector) previewWasVisible = preview && IsWindowVisible(preview);
@@ -398,11 +419,8 @@ void BeginCapture(Mode mode) {
 
     selectionMode = mode;
     selectionDesktop = desktop;
-    if (mode == Mode::Window) {
-        if (hadVisibleWindow) DwmFlush();
-        backdrop = CaptureDesktop(desktop);
-    }
-    selector = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
+    // Click-through and inactive until the screen is copied, so the app below keeps its hover style and open menus.
+    selector = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
                                selectorClass, nullptr, WS_POPUP,
                                desktop.left, desktop.top, desktop.right - desktop.left,
                                desktop.bottom - desktop.top, nullptr, nullptr, instance, nullptr);
@@ -415,8 +433,31 @@ void BeginCapture(Mode mode) {
     // Without this the shell takes the monitor-covering selector for a fullscreen app and drops the taskbars
     // below other windows, so whatever sat behind them pops up.
     SetPropW(selector, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
-    ShowWindow(selector, SW_SHOW);
+    // Left out of screen copies, so the dim shows at once and the slow full-desktop copy (~120ms on 4 monitors) runs under it.
+    SetWindowDisplayAffinity(selector, WDA_EXCLUDEFROMCAPTURE);
+    ShowWindow(selector, SW_SHOWNA);
+    UpdateWindow(selector);
+    DwmFlush();
+    backdrop = CaptureDesktop(desktop);
+    if (backdrop) {
+        frozenView = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, frozenClass, nullptr, WS_POPUP,
+                                     desktop.left, desktop.top, desktop.right - desktop.left,
+                                     desktop.bottom - desktop.top, nullptr, nullptr, instance, nullptr);
+    }
+    if (!frozenView) {
+        CloseSelector();
+        RestorePreview();
+        Notify(L"화면을 캡처할 수 없습니다.");
+        return;
+    }
+    SetPropW(frozenView, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
+    SetWindowPos(frozenView, selector, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateWindow(frozenView);
+    SetWindowLongPtrW(selector, GWL_EXSTYLE,
+                      GetWindowLongPtrW(selector, GWL_EXSTYLE) & ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT | WS_EX_NOACTIVATE));
     SetForegroundWindow(selector);
+    // The selector may not get keyboard focus (foreground rules), so Esc is caught system-wide while it is open.
+    RegisterHotKey(host, escapeHotkey, MOD_NOREPEAT, VK_ESCAPE);
     if (mode == Mode::Window) {
         POINT cursor{};
         if (GetCursorPos(&cursor)) HighlightWindow(cursor);
@@ -427,7 +468,12 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
     if (message == WM_INITDIALOG) {
         std::wstring textKey = L"Alt";
         for (const auto& [key, name] : textKeys) if (key == TextKey()) textKey = name;
-        std::wstring help = L"■ 캡처\r\n";
+        std::wstring help = L"★★ 클립보드는 항상 최신 결과로 바로 바뀝니다 ★★\r\n"
+                            L"  • 캡처하는 즉시 이미지가 클립보드에 들어갑니다. 바로 붙여넣으세요.\r\n"
+                            L"  • 개인정보 자동 가림이 끝나면 가린 이미지로 다시 교체됩니다.\r\n"
+                            L"  • 주석을 그리고·옮기고·지우고·되돌릴 때마다 클립보드가 결과 이미지로 바로 교체됩니다.\r\n"
+                            L"  • 탭을 바꾸면 그 탭의 이미지로 교체됩니다.\r\n"
+                            L"\r\n■ 캡처\r\n";
         for (int mode = 1; mode <= static_cast<int>(Mode::Window); ++mode) {
             auto label = CaptureMenuLabel(mode);
             if (const auto tab = label.find(L'\t'); tab != std::wstring::npos) label.replace(tab, 1, L": ");
@@ -435,41 +481,22 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
         }
         help += L"  • 영역: 드래그해서 범위를 고릅니다.\r\n"
                 L"  • 창: 강조된 창을 클릭합니다.\r\n"
-                L"  • Esc: 선택을 취소합니다.\r\n"
-                L"\r\n■ 주석 그리기\r\n"
-                L"  • 왼쪽 드래그: 사각형\r\n"
-                L"  • 오른쪽 클릭 또는 드래그: 텍스트\r\n"
-                L"  • " + textKey + L" + 왼쪽 클릭: 번호 스탬프 (캡처마다 1부터, 다른 주석 위에도 찍힘)\r\n"
-                L"  • 주석 색은 사각형·스탬프·글자에 함께 적용됩니다.\r\n"
-                L"\r\n■ 텍스트 입력\r\n"
-                L"  • Enter: 적용    Shift+Enter: 줄바꿈    Esc: 취소\r\n"
-                L"  • 상자는 입력에 맞게 커지고, 적용하면 글자에 맞게 줄어듭니다.\r\n"
-                L"  • 입력 중 Ctrl+Z/A/C/X/V는 글자에 적용됩니다.\r\n"
-                L"\r\n■ 주석 선택과 수정\r\n"
-                L"  • 클릭: 선택 (사각형은 안쪽 어디든)\r\n"
-                L"  • 테두리 끌기: 이동    Delete: 삭제    Enter: 선택한 텍스트 수정\r\n"
-                L"  • 흰 핸들 8개 끌기: 크기 변경    텍스트 더블클릭: 수정\r\n"
-                L"  • 휠: 테두리 두께·글자 크기·스탬프 크기 (그리는 중에도 가능)\r\n"
-                L"  • Esc: 선택 해제, 선택이 없으면 창 닫기\r\n"
-                L"  • Ctrl+Z: 되돌리기 (연속한 휠 조절은 한 번에)\r\n"
-                L"\r\n■ 화면 보기\r\n"
-                L"  • Ctrl+휠: 마우스 위치 기준 확대(최대 8배)·축소(최대 1/8)\r\n"
-                L"  • 창에 맞는 크기를 지나면 그 크기에서 한 번 멈춥니다.\r\n"
-                L"  • 확대 중 휠 버튼을 누른 채 끌기: 화면 이동\r\n"
-                L"\r\n■ 복사와 저장\r\n"
-                L"  • Ctrl+C: 주석을 포함한 원본 크기 이미지 복사 (창은 열린 채로)\r\n"
-                L"  • 주석이 바뀔 때마다 자동으로 복사됩니다. 자동 복사는 Win+V 기록에 남지 않습니다.\r\n"
-                L"  • Ctrl+S: 입력 중인 글자까지 포함해 원본 크기 PNG로 저장\r\n"
+                L"  • Esc: 취소\r\n"
+                L"\r\n■ 주석\r\n"
+                L"  • 왼쪽 드래그: 사각형    오른쪽 클릭·드래그: 텍스트\r\n"
+                L"  • " + textKey + L" + 왼쪽 클릭: 번호 스탬프\r\n"
+                L"  • 클릭: 선택    끌기: 이동    핸들 끌기: 크기    Delete: 삭제\r\n"
+                L"  • 더블클릭: 텍스트 수정, 사각형 안 채우기 켜기/끄기\r\n"
+                L"  • 휠: 두께·글자·스탬프 크기    Ctrl+Z: 되돌리기\r\n"
+                L"  • 선택 후 Ctrl+C/X/V: 주석 복사·잘라내기·붙여넣기\r\n"
+                L"  • 텍스트 입력: Enter 적용, Shift+Enter 줄바꿈, Esc 취소\r\n"
+                L"\r\n■ 보기·저장\r\n"
+                L"  • Ctrl+휠: 확대·축소    확대 중 휠 버튼 끌기: 이동\r\n"
+                L"  • Ctrl+C: 이미지 복사 (Win+V 기록에 남음)    Ctrl+S: PNG 저장\r\n"
+                L"  • 탭 오른쪽 클릭: 저장·복사·닫기\r\n"
                 L"\r\n■ 개인정보 자동 가림\r\n"
-                L"  • 캡처 후 OCR로 주민·외국인등록번호, 전화번호, 이메일, 카드·여권·운전면허번호를 찾아 검게 가립니다.\r\n"
-                L"  • 가림이 끝나기 전 Ctrl+C·Ctrl+S는 가린 뒤에 실행됩니다.\r\n"
-                L"  • 잘못 가린 곳은 Ctrl+Z나 삭제로 되돌립니다.\r\n"
-                L"  • 작은 글자(약 9px 미만)는 놓칠 수 있고, Windows OCR 언어가 없으면 제목줄에 실패를 알립니다.\r\n"
-                L"  • 트레이에서 켜고 끄며(기본 켜짐), 다음 캡처부터 적용됩니다.\r\n"
-                L"\r\n■ 설정 바꾸기\r\n"
-                L"  • 트레이: 주석 색상, 스탬프 키, 개인정보 자동 가림, 단축키 설정, 도움말, 종료\r\n"
-                L"  • 창 위치·크기, 도구 크기, 색, 스탬프 키는 다음 실행에도 유지됩니다.\r\n"
-                L"  • Windows 로그인 때 자동으로 시작하며, Windows 시작 앱 설정에서 끌 수 있습니다.";
+                L"  • 주민·외국인등록번호, 전화번호, 이메일, 카드·여권·운전면허번호를 검게 가립니다.\r\n"
+                L"  • 잘못 가린 곳은 Ctrl+Z나 Delete로 지웁니다. 트레이에서 끌 수 있습니다.";
         SetDlgItemTextW(dialog, IDC_HELP_TEXT, help.c_str());
         SetFocus(GetDlgItem(dialog, IDOK));  // default focus on the edit selects all its text
         return FALSE;
@@ -481,7 +508,7 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
     return FALSE;
 }
 
-void TrayMenu(WPARAM point) {
+void TrayMenu(POINT point) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     if (preview) {
@@ -499,10 +526,13 @@ void TrayMenu(WPARAM point) {
     AppendMenuW(menu, MF_STRING | (AutoMaskEnabled() ? MF_CHECKED : MF_UNCHECKED), maskCommand, L"개인정보 자동 가림");
     AppendMenuW(menu, MF_STRING, settingsCommand, L"단축키 설정…");
     AppendMenuW(menu, MF_STRING, helpCommand, L"도움말");
+    const std::wstring update = pendingUpdate ? L"v" + pendingUpdate->version + L" 업데이트 설치"
+                                              : L"업데이트 확인 (현재 v" APP_VERSION L")";
+    AppendMenuW(menu, MF_STRING | (installing ? MF_GRAYED : 0), updateCommand, update.c_str());
     AppendMenuW(menu, MF_STRING, quitCommand, L"종료");
     SetForegroundWindow(host);
     const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                                        GET_X_LPARAM(point), GET_Y_LPARAM(point), 0, host, nullptr);
+                                        point.x, point.y, 0, host, nullptr);
     DestroyMenu(menu);
     PostMessageW(host, WM_NULL, 0, 0);
     if (command == quitCommand) {
@@ -522,6 +552,12 @@ void TrayMenu(WPARAM point) {
         SetTextKey(textKeys[command - textCommand].first);
     } else if (command == colorCommand) {
         ChooseAnnotationColor(host);
+    } else if (command == updateCommand) {
+        if (pendingUpdate) StartUpdate(host);
+        else {
+            manualCheck = true;
+            CheckForUpdate(host, updateChecked);
+        }
     }
 }
 
@@ -533,7 +569,10 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     switch (message) {
     case WM_HOTKEY:
         // A selection already on screen owns the input until it finishes or is cancelled.
-        if (selector) return 0;
+        if (selector) {
+            if (wParam == escapeHotkey) PostMessageW(selector, WM_CLOSE, 0, 0);
+            return 0;
+        }
         if (const int mode = CaptureModeForHotkey(wParam)) {
             constexpr WORD modifiers = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
             if (HIWORD(lParam) == 'S' && (LOWORD(lParam) & modifiers) == MOD_CONTROL && preview &&
@@ -544,17 +583,35 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
     case trayMessage:
         if (LOWORD(lParam) == WM_CONTEXTMENU || LOWORD(lParam) == NIN_SELECT ||
-            LOWORD(lParam) == NIN_KEYSELECT) TrayMenu(wParam);
-        return 0;
-    case windowReady:
-        if (windowImage.valid() && windowImage.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            ShowResult(windowImage.get(), windowAnchor);
-        }
+            LOWORD(lParam) == NIN_KEYSELECT) TrayMenu({GET_X_LPARAM(wParam), GET_Y_LPARAM(wParam)});
         return 0;
     case WM_DISPLAYCHANGE:
         if (selector) {
             CloseSelector();
             RestorePreview();
+        }
+        return 0;
+    case WM_TIMER:
+        if (wParam == updateTimer && !pendingUpdate) CheckForUpdate(window, updateChecked);
+        return 0;
+    case updateChecked: {
+        std::unique_ptr<UpdateInfo> found(reinterpret_cast<UpdateInfo*>(lParam));
+        const bool manual = std::exchange(manualCheck, false);
+        if (found) {
+            pendingUpdate = std::move(found);
+            SetUpdateAvailable(true);
+            if (manual) StartUpdate(window);
+        } else if (manual) {
+            Notify(wParam ? L"최신 버전(v" APP_VERSION L")을 사용 중입니다." : L"업데이트를 확인하지 못했습니다. 네트워크 연결 후 다시 시도하세요.",
+                   wParam ? NIIF_INFO : NIIF_WARNING);
+        }
+        return 0;
+    }
+    case updateInstalled:
+        if (wParam) DestroyWindow(window);  // the swap script waits for this exe to unlock
+        else {
+            installing = false;
+            Notify(L"업데이트를 내려받지 못했습니다. 잠시 후 다시 시도하세요.");
         }
         return 0;
     case WM_DESTROY: {
@@ -580,6 +637,21 @@ bool RegisterAppClass(const wchar_t* name, WNDPROC proc, const wchar_t* cursor) 
 }
 }
 
+void ShowAppMenu(POINT screen) {
+    TrayMenu(screen);
+}
+
+void StartUpdate(HWND owner) {
+    if (!pendingUpdate || installing) return;
+    std::wstring prompt = L"v" + pendingUpdate->version + L" 업데이트가 있습니다. (현재 v" APP_VERSION L")\n\n";
+    if (!pendingUpdate->notes.empty()) prompt += pendingUpdate->notes + L"\n\n";
+    prompt += L"지금 설치하고 다시 시작할까요? 열린 캡처는 닫힙니다.";
+    if (MessageBoxW(owner, prompt.c_str(), appName, MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST) != IDYES) return;
+    installing = true;
+    Notify(L"업데이트를 내려받는 중입니다…", NIIF_INFO);
+    InstallUpdate(*pendingUpdate, host, updateInstalled);
+}
+
 void ShowHelp(HWND owner) {
     DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_HELP), owner, HelpProc, 0);
 }
@@ -597,6 +669,7 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     if (RegisterAppClass(hostClass, HostProc, IDC_ARROW) &&
         RegisterAppClass(selectorClass, SelectorProc, IDC_CROSS) &&
+        RegisterAppClass(frozenClass, FrozenProc, IDC_CROSS) &&
         RegisterPreview(instance)) {
         host = CreateWindowExW(WS_EX_TOOLWINDOW, hostClass, appName, WS_POPUP,
                                0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
@@ -611,6 +684,10 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
 
     if (!RegisterCaptureHotkeys(host)) Notify(L"일부 단축키가 이미 사용 중입니다. 알림 영역 메뉴에서 변경할 수 있습니다.");
     if (!RegisterStartup()) Notify(L"Windows 로그인 자동 시작을 등록할 수 없습니다.");
+    if (wcsstr(GetCommandLineW(), L"--updated")) Notify(L"v" APP_VERSION L"로 업데이트했습니다.", NIIF_INFO);
+    if (wcsstr(GetCommandLineW(), L"--update-failed")) Notify(L"업데이트를 설치하지 못했습니다. 다시 시도하세요.");
+    CheckForUpdate(host, updateChecked);
+    SetTimer(host, updateTimer, 60 * 60 * 1000, nullptr);
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

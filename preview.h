@@ -13,6 +13,11 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
 void ChooseAnnotationColor(HWND owner);
 // Modal help dialog listing every feature and the current capture hotkeys.
 void ShowHelp(HWND owner);
+// Defined in main.cpp: the tray menu at a screen point, and the prompt that installs a found update.
+void ShowAppMenu(POINT screen);
+void StartUpdate(HWND owner);
+// Shows the title bar's update button once a newer release is found.
+void SetUpdateAvailable(bool available);
 bool AutoMaskEnabled();
 void SetAutoMask(bool on);
 inline constexpr std::array<std::pair<UINT, const wchar_t*>, 3> textKeys{
