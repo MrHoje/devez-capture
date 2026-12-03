@@ -1,5 +1,6 @@
 #include "capture.h"
 #include "geometry.h"
+#include "mask.h"
 #include "resource.h"
 #include "ui_graphics.h"
 
@@ -7,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <objidl.h>
 #include <gdiplus.h>
 
@@ -58,6 +60,7 @@ void CheckGeometry() {
     Check(zoomedPixel.x == 1 && zoomedPixel.y == 1, "hit testing at enlarged bottom-right pixel");
     Check(Same(FitImage({1080, 1920}, {-380, 40, 980, 1040}), {19, 40, 581, 1040}), "portrait image centered in wide viewport");
     Check(Same(FitImage(fourK, {0, 32, 120, 32}), {}), "minimized viewport has no canvas");
+    Check(Same(FitImage({330, 70}, {0, 32, 1536, 864}), {603, 413, 933, 483}), "small capture shown at actual pixel size");
 
     constexpr RECT smallWork{-1920, 0, 0, 1040};
     constexpr RECT normal{-1850, 60, -700, 740};
@@ -85,7 +88,7 @@ void CheckPngAndIcon() {
     HDC dc = CreateCompatibleDC(nullptr);
     const auto original = dc ? SelectObject(dc, image.bitmap) : nullptr;
     if (!original) { if (dc) DeleteDC(dc); Check(false, "select 4K DIB"); return; }
-    DrawStamp(dc, {3400, 1880, 3550, 2030}, L"75");
+    DrawStamp(dc, {3400, 1880, 3550, 2030}, L"75", RGB(255, 0, 0));
     GdiFlush();
     SelectObject(dc, original);
     DeleteDC(dc);
@@ -116,7 +119,66 @@ void CheckPngAndIcon() {
         SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
     } else Check(false, "prepare read-only destination");
     DeleteFileW(path.c_str());
-    ReleaseAppFont();
+}
+
+void CheckStampInk() {
+    Image image({100, 100});
+    HDC dc = CreateCompatibleDC(nullptr);
+    const auto original = dc && image.bitmap ? SelectObject(dc, image.bitmap) : nullptr;
+    if (!original) { if (dc) DeleteDC(dc); Check(false, "select stamp DIB"); return; }
+    auto* pixels = static_cast<DWORD*>(image.pixels);
+    std::fill_n(pixels, 100 * 100, 0x00808080);
+    DrawStamp(dc, {0, 0, 100, 100}, L"8", RGB(255, 255, 255));
+    GdiFlush();
+    const bool dark = std::any_of(pixels, pixels + 100 * 100, [](DWORD pixel) { return (pixel & 0xff) < 80; });
+    Check((pixels[50 * 100 + 8] & 0xffffff) == 0xffffff && dark, "white stamp keeps a dark, readable number");
+    SelectObject(dc, original);
+    DeleteDC(dc);
+}
+
+void CheckMasking() {
+    // Dummy values only: sequential digits, formats from the guidelines, and a standard test card.
+    const auto hit = [](std::wstring_view text) { return !SensitiveRanges(text).empty(); };
+    Check(hit(L"주민 900101-1234567") && hit(L"9001011234567"), "resident number with and without hyphen");
+    Check(!hit(L"991301-1234567") && !hit(L"900101-9234567"), "impossible month and gender digit rejected");
+    Check(!hit(L"주문 12900101123456789"), "longer order number is not a resident number");
+    Check(hit(L"연락처: O1O-1234-5678") && hit(L"010 1234 5678") && hit(L"010–1234–5678") &&
+          hit(L"010•1234•5678") && hit(L"010.1234.5678") && hit(L"a.b@example.com"), "mobile number with OCR look-alikes");
+    Check(hit(L"02-123-4567") && !hit(L"2024-01-15 12:30") && !hit(L"Windows 11 Pro 10.0.26200"), "landline vs dates and versions");
+    Check(hit(L"4111-1111-1111-1111") && !hit(L"4111-1111-1111-1112"), "card number needs a Luhn checksum");
+    Check(hit(L"여권 M12345678") && hit(L"M123A4567") && !hit(L"SKU12345678"), "passport numbers");
+    Check(hit(L"00-00-000000-00") && hit(L"user@example.com"), "driver licence and email");
+    const auto range = SensitiveRanges(L"전화 010-1234-5678 끝");
+    Check(range.size() == 1 && range[0].first == 3 && range[0].second == 16, "match range covers only the number");
+
+    Image image({520, 80});
+    if (!image.bitmap) { Check(false, "allocate OCR sample"); return; }
+    std::fill_n(static_cast<DWORD*>(image.pixels), 520 * 80, 0x00ffffff);
+    HDC dc = CreateCompatibleDC(nullptr);
+    const auto original = dc ? SelectObject(dc, image.bitmap) : nullptr;
+    HFONT font = AppFont(18);
+    if (!original || !font) { if (dc) DeleteDC(dc); Check(false, "draw OCR sample"); return; }
+    const auto oldFont = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(0, 0, 0));
+    TextOutW(dc, 10, 30, L"연락처", 3);
+    TextOutW(dc, 200, 30, L"010-1234-5678", 13);
+    GdiFlush();
+    SelectObject(dc, oldFont);
+    SelectObject(dc, original);
+    DeleteObject(font);
+    DeleteDC(dc);
+
+    std::optional<std::vector<RECT>> found;
+    const auto started = GetTickCount64();
+    std::thread([&] { found = FindSensitiveRects(image); }).join();
+    if (!found) {
+        std::puts("Windows OCR unavailable: OCR masking check skipped");
+        return;
+    }
+    std::printf("OCR on 520x80 took %llu ms\n", GetTickCount64() - started);
+    Check(found->size() == 1 && (*found)[0].left >= 180 && (*found)[0].left <= 210 && (*found)[0].right >= 320,
+          "OCR covers the rendered phone number and not its label");
 }
 }
 
@@ -125,6 +187,9 @@ int main() {
     CheckGeometry();
     LoadAppFont(GetModuleHandleW(nullptr));
     CheckPngAndIcon();
-    if (passed) std::puts("4K PNG, mixed-DPI geometry, display layouts and ICO checks passed");
+    CheckStampInk();
+    CheckMasking();
+    ReleaseAppFont();
+    if (passed) std::puts("4K PNG, mixed-DPI geometry, display layouts, ICO and masking checks passed");
     return passed ? 0 : 1;
 }

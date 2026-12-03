@@ -13,12 +13,15 @@ constexpr RECT InnerBounds(RECT bounds, LONG thickness) {
 
 static_assert(InnerBounds({10, 20, 100, 80}, 2).right == 98);
 
-bool UploadOutline(HWND window, POINT origin, SIZE size, DragGuide guide) {
+bool UploadOutline(HWND window, POINT origin, SIZE size, DragGuide guide, COLORREF box) {
     Image surface(size);
     if (!surface.bitmap) return false;
     auto* pixels = static_cast<DWORD*>(surface.pixels);
-    if (guide == DragGuide::Box || guide == DragGuide::Window) {
-        std::fill_n(pixels, static_cast<size_t>(size.cx) * size.cy, guide == DragGuide::Box ? 0xffff0000 : 0xffff953f);
+    if (guide == DragGuide::Shade) {
+        std::fill_n(pixels, static_cast<size_t>(size.cx) * size.cy, 0x54000000);  // premultiplied black, alpha 84 like the selector dim
+    } else if (guide == DragGuide::Box || guide == DragGuide::Window) {
+        const DWORD boxPixel = 0xff000000 | GetRValue(box) << 16 | GetGValue(box) << 8 | GetBValue(box);
+        std::fill_n(pixels, static_cast<size_t>(size.cx) * size.cy, boxPixel);
     } else {
         for (LONG y = 0; y < size.cy; ++y) {
             for (LONG x = 0; x < size.cx; ++x) {
@@ -56,17 +59,18 @@ bool SetWindowCutout(HWND window, RECT bounds, RECT cutout) {
     return false;
 }
 
-bool DragOutline::Move(HWND owner, RECT bounds, LONG thickness, DragGuide guide) {
-    if (IsRectEmpty(&bounds)) {
+bool DragOutline::Move(HWND owner, RECT bounds, LONG thickness, DragGuide guide, COLORREF box) {
+    const bool shade = guide == DragGuide::Shade;
+    if (IsRectEmpty(&bounds) && !shade) {
         if (window) ShowWindow(window, SW_HIDE);
         return true;
     }
 
     POINT position{};
     ClientToScreen(owner, &position);
+    RECT client{};
+    GetClientRect(owner, &client);
     if (!window) {
-        RECT client{};
-        GetClientRect(owner, &client);
         const auto module = GetModuleHandleW(nullptr);
         WNDCLASSW type{};
         type.hInstance = module;
@@ -78,11 +82,19 @@ bool DragOutline::Move(HWND owner, RECT bounds, LONG thickness, DragGuide guide)
         window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | topmost,
                                  outlineClass, nullptr, WS_POPUP, position.x, position.y, client.right, client.bottom,
                                  owner, nullptr, module, nullptr);
-        if (!window || !UploadOutline(window, position, {client.right, client.bottom}, guide)) {
+        if (!window || !UploadOutline(window, position, {client.right, client.bottom}, guide, box)) {
             Clear();
             return false;
         }
         origin = position;
+        color = box;
+    }
+    if (color != box) {
+        if (!UploadOutline(window, position, {client.right, client.bottom}, guide, box)) {
+            Clear();
+            return false;
+        }
+        color = box;
     }
 
     if (origin.x != position.x || origin.y != position.y) {
@@ -92,7 +104,8 @@ bool DragOutline::Move(HWND owner, RECT bounds, LONG thickness, DragGuide guide)
         }
         origin = position;
     }
-    if (!SetWindowCutout(window, bounds, InnerBounds(bounds, thickness))) {
+    // Shade dims the whole owner and leaves bounds clear; other guides keep only a ring of thickness.
+    if (!SetWindowCutout(window, shade ? client : bounds, shade ? bounds : InnerBounds(bounds, thickness))) {
         Clear();
         return false;
     }

@@ -2,8 +2,21 @@
 
 #include "capture.h"
 
+#include <array>
+#include <utility>
+
 extern HWND preview;
 inline constexpr UINT previewSaveMessage = WM_APP + 3;
 bool RegisterPreview(HINSTANCE instance);
 bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instance);
-void NotifyPreviewCopied();
+// One color for boxes, stamps and text.
+void ChooseAnnotationColor(HWND owner);
+// Modal help dialog listing every feature and the current capture hotkeys.
+void ShowHelp(HWND owner);
+bool AutoMaskEnabled();
+void SetAutoMask(bool on);
+inline constexpr std::array<std::pair<UINT, const wchar_t*>, 3> textKeys{
+    {{VK_MENU, L"Alt"}, {VK_CONTROL, L"Ctrl"}, {VK_SHIFT, L"Shift"}}};
+// Virtual key (VK_MENU, VK_CONTROL or VK_SHIFT) held with a left click or drag to add text.
+UINT TextKey();
+void SetTextKey(UINT key);

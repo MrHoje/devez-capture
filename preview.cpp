@@ -1,6 +1,7 @@
 #include "preview.h"
 #include "drag_outline.h"
 #include "geometry.h"
+#include "mask.h"
 #include "ui_graphics.h"
 #include "resource.h"
 
@@ -8,8 +9,11 @@
 #include <array>
 #include <cmath>
 #include <commctrl.h>
+#include <commdlg.h>
 #include <cstring>
+#include <dwmapi.h>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include <windowsx.h>
@@ -20,8 +24,8 @@ namespace {
 using geometry::ToCanvas;
 using geometry::ToImage;
 constexpr wchar_t previewClass[] = L"DevezCapture.Preview";
-constexpr wchar_t previewTitle[] = L"Devez Capture · Ctrl+Z 실행 취소 · Ctrl+C 복사 · Ctrl+S 저장";
-constexpr wchar_t editTitle[] = L"Devez Capture · 휠 글자 크기 · Enter 적용";
+constexpr wchar_t previewTitle[] = L"DevezCapture";
+constexpr wchar_t editTitle[] = L"DevezCapture · 텍스트 편집";
 constexpr wchar_t settingsKey[] = L"Software\\Devez Capture";
 constexpr DWORD previewStyle = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
 constexpr DWORD previewExStyle = WS_EX_APPWINDOW;
@@ -29,16 +33,35 @@ constexpr COLORREF red = RGB(255, 0, 0);
 constexpr UINT_PTR minimizeButton = 20;
 constexpr UINT_PTR maximizeButton = 21;
 constexpr UINT_PTR closeButton = 22;
-constexpr UINT_PTR deleteButton = 30;
-constexpr UINT_PTR resizeButton = 31;
-constexpr UINT_PTR moveButton = 32;
-constexpr UINT_PTR editButton = 33;
 constexpr wchar_t strokeKey[] = L"BorderThickness";
 constexpr wchar_t fontKey[] = L"TextSize";
 constexpr wchar_t stampKey[] = L"StampSize";
+// Stamp modifier key (the variable names still say text from when this key drew text).
+constexpr wchar_t textModifierKey[] = L"StampKey";
+constexpr COLORREF emptyArea = RGB(224, 224, 224);
+constexpr COLORREF selectionFrame = RGB(0, 120, 215);
+constexpr COLORREF windowBorder = RGB(112, 112, 112);
+constexpr COLORREF imageBorder = RGB(176, 176, 176);
+// Box, stamp and text share one color; the key keeps the name the border color was saved under.
+constexpr wchar_t colorKey[] = L"BorderColor";
+COLORREF noteColor = red;
 constexpr UINT_PTR caretTimer = 1001;
+constexpr UINT_PTR autoCopyTimer = 1002;
+constexpr UINT editorReflow = WM_APP + 4;
+constexpr UINT maskFound = WM_APP + 5;
 
-enum class Tool { None, Box, Text, Stamp };
+enum class Tool { None, Box, Text, Stamp, Mask };
+
+struct MaskResult {
+    unsigned generation;
+    std::optional<std::vector<RECT>> areas;
+};
+unsigned maskGeneration;
+bool masking;
+bool copyAfterMask;
+bool saveAfterMask;
+bool autoMask = true;
+constexpr wchar_t autoMaskKey[] = L"AutoMask";
 
 constexpr int WheelSize(bool text, int current, int steps) {
     return std::clamp(current + (text ? 2 : 1) * steps, text ? 8 : 1, text ? 200 : 40);
@@ -86,49 +109,41 @@ int stroke = 2;
 int fontSize = 24;
 int stampSize = 40;
 int nextStamp = 1;
+UINT textModifier = VK_MENU;
 int wheel = 0;
+int wheelNote = -1;
+size_t wheelHistory;
 POINT dragStart;
 bool paintDraft;
 bool composing;
+bool reflowPending;
 bool newText;
 HWND editor;
-HWND editorCaret;
 bool caretLit;
 RECT caretBounds;
 RECT editorFrame;
 int editorFontHeight;
 Annotation editBefore;
 HFONT editorFont;
-HBRUSH editorBackground;
 RECT savedBounds;
-std::array<HWND, 3> captionButtons{};
-std::array<HWND, 4> annotationButtons{};
-int hovered = -1;
-RECT hoverArea{};
+std::array<HWND, 3> captionButtons{};  // minimize, maximize, close
+constexpr int captionCount = 3;
+// Resize handles clockwise from the top-left corner, as the side each one pulls.
+constexpr std::array<POINT, 8> handleSides{{{-1, -1}, {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}}};
 struct Adjustment {
     int index = -1;
-    bool resize{};
+    int handle = -1;  // -1 moves the note
+    bool dragging{};
+    POINT click{};
     POINT start{};
-    Annotation value;
+    Annotation before;
 } adjustment;
 
-void UpdateHover(POINT point);
-void HideAnnotationButtons();
-void BeginAdjustment(POINT point, bool resize);
+void Select(int index);
 
 void TrackLeave(HWND window) {
     TRACKMOUSEEVENT tracking{sizeof(tracking), TME_LEAVE, window, 0};
     TrackMouseEvent(&tracking);
-}
-
-void HoverAtCursor() {
-    POINT cursor{};
-    if (!GetCursorPos(&cursor)) return;
-    const auto under = WindowFromPoint(cursor);
-    if (under == preview || IsChild(preview, under)) {
-        ScreenToClient(preview, &cursor);
-        UpdateHover(cursor);
-    } else HideAnnotationButtons();
 }
 
 int UiScale(HWND window, int pixels) {
@@ -143,20 +158,10 @@ RECT CaptionRect(HWND window) {
 }
 
 LRESULT CALLBACK ControlProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
-    const auto id = static_cast<UINT_PTR>(GetDlgCtrlID(window));
-    if (message == WM_LBUTTONDOWN && (id == moveButton || id == resizeButton)) {
-        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        MapWindowPoints(window, preview, &point, 1);
-        BeginAdjustment(point, id == resizeButton);
-        return 0;
-    }
     if (message == WM_MOUSEMOVE) {
         TrackLeave(window);
         InvalidateRect(window, nullptr, FALSE);
-    } else if (message == WM_MOUSELEAVE) {
-        InvalidateRect(window, nullptr, FALSE);
-        if (id >= deleteButton) HoverAtCursor();
-    }
+    } else if (message == WM_MOUSELEAVE) InvalidateRect(window, nullptr, FALSE);
     return DefSubclassProc(window, message, wParam, lParam);
 }
 
@@ -170,10 +175,9 @@ HWND MakeControl(HWND owner, UINT_PTR id, const wchar_t* label) {
 void PositionCaptionButtons(HWND window) {
     const auto top = CaptionRect(window);
     const int width = UiScale(window, 40);
-    const int height = UiScale(window, 26);
-    for (int i = 0; i < static_cast<int>(captionButtons.size()); ++i) {
-        if (captionButtons[i]) SetWindowPos(captionButtons[i], nullptr, top.right - (3 - i) * width,
-                                            (top.bottom - height) / 2, width, height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    for (int i = 0; i < captionCount; ++i) {
+        if (captionButtons[i]) SetWindowPos(captionButtons[i], nullptr, top.right - (captionCount - i) * width,
+                                            0, width, top.bottom, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
     if (captionButtons[1]) SetWindowTextW(captionButtons[1], IsZoomed(window) ? L"이전 크기로" : L"최대화");
 }
@@ -182,15 +186,15 @@ void PaintTitleBar(HDC dc, HWND window, RECT dirty) {
     RECT title = CaptionRect(window);
     RECT part{};
     if (!IntersectRect(&part, &title, &dirty)) return;
-    SetDCBrushColor(dc, RGB(31, 31, 31));
+    SetDCBrushColor(dc, RGB(243, 243, 243));
     FillRect(dc, &part, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     title.left = UiScale(window, 12);
-    title.right -= 3 * UiScale(window, 40) + UiScale(window, 8);
+    title.right -= captionCount * UiScale(window, 40) + UiScale(window, 8);
     if (IsRectEmpty(&title)) return;
-    if (HFONT font = AppFont(UiScale(window, 13))) {
+    if (HFONT font = AppFont(UiScale(window, 13), CLEARTYPE_QUALITY)) {
         const auto original = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(225, 225, 225));
+        SetTextColor(dc, RGB(27, 27, 27));
         wchar_t text[180]{};
         GetWindowTextW(window, text, static_cast<int>(std::size(text)));
         DrawTextW(dc, text, -1, &title, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -213,6 +217,16 @@ constexpr RECT StampBounds(POINT center, SIZE image, int diameter) {
 static_assert(StampBounds({99, 59}, {100, 60}, 40).left == 60 &&
               StampBounds({0, 0}, {15, 10}, 40).bottom == 10);
 
+// A box's number sits just outside its right border, below the corner handle, and grows with the border.
+constexpr RECT BoxStampBounds(RECT box, int thickness, SIZE image) {
+    const int diameter = std::max(20, thickness * 3 + 14);
+    return StampBounds({box.right + 4 + diameter / 2, box.top + diameter + diameter / 2}, image, diameter);
+}
+
+static_assert(BoxStampBounds({10, 30, 50, 60}, 4, {100, 100}).left == 54 &&
+              BoxStampBounds({10, 30, 50, 60}, 2, {100, 100}).bottom == 70 &&
+              BoxStampBounds({10, 0, 100, 60}, 4, {100, 100}).right == 100);
+
 void RememberToolSize(Tool tool, int size) {
     auto& setting = tool == Tool::Stamp ? stampSize : tool == Tool::Text ? fontSize : stroke;
     if (tool == Tool::Stamp) size = std::clamp(size, 16, 160);
@@ -223,12 +237,40 @@ void RememberToolSize(Tool tool, int size) {
                     REG_DWORD, &value, sizeof(value));
 }
 
-RECT Canvas(HWND window) {
+RECT Viewport(HWND window) {
     RECT client{};
     GetClientRect(window, &client);
     client.top = CaptionRect(window).bottom;
-    return latest ? geometry::FitImage(ImageSize(*latest), client) : RECT{};
+    return client;
 }
+
+// Image rect in client pixels while zoomed with Ctrl+wheel; empty means fit to the window.
+RECT zoomView{};
+POINT panFrom{};
+bool panning;
+
+RECT Canvas(HWND window) {
+    if (!latest) return {};
+    return IsRectEmpty(&zoomView) ? geometry::FitImage(ImageSize(*latest), Viewport(window)) : zoomView;
+}
+
+// Scale the image rect to `width` keeping the pixel under `anchor` in place, then keep the viewport covered.
+constexpr RECT ZoomView(RECT view, POINT anchor, LONG width, SIZE image, RECT viewport) {
+    const LONG height = static_cast<LONG>(static_cast<long long>(width) * image.cy / image.cx);
+    const LONG left = anchor.x - static_cast<LONG>(static_cast<long long>(anchor.x - view.left) * width / (view.right - view.left));
+    const LONG top = anchor.y - static_cast<LONG>(static_cast<long long>(anchor.y - view.top) * height / (view.bottom - view.top));
+    const auto place = [](LONG start, LONG extent, LONG low, LONG high) {
+        return extent <= high - low ? low + (high - low - extent) / 2 : std::clamp(start, high - extent, low);
+    };
+    const LONG x = place(left, width, viewport.left, viewport.right);
+    const LONG y = place(top, height, viewport.top, viewport.bottom);
+    return {x, y, x + width, y + height};
+}
+
+static_assert(ZoomView({0, 0, 100, 50}, {50, 25}, 200, {400, 200}, {0, 0, 100, 50}).left == -50 &&
+              ZoomView({0, 0, 100, 50}, {0, 0}, 200, {400, 200}, {0, 0, 100, 50}).top == 0 &&
+              ZoomView({-90, 0, 110, 100}, {0, 0}, 200, {400, 200}, {0, 0, 100, 50}).left == -90 &&
+              ZoomView({-150, 0, 50, 100}, {0, 0}, 200, {400, 200}, {0, 0, 100, 50}).left == -100);
 
 int Scaled(int value, RECT canvas, SIZE source) {
     return std::max(1, MulDiv(value, canvas.right - canvas.left, source.cx));
@@ -247,7 +289,7 @@ HFONT AnnotationFont(int height) {
 }
 
 void DrawBox(HDC dc, RECT box, int thickness) {
-    if (HPEN pen = CreatePen(PS_INSIDEFRAME, thickness, red)) {
+    if (HPEN pen = CreatePen(PS_INSIDEFRAME, thickness, noteColor)) {
         const auto oldPen = SelectObject(dc, pen);
         const auto oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
         Rectangle(dc, box.left, box.top, box.right, box.bottom);
@@ -260,20 +302,30 @@ void DrawBox(HDC dc, RECT box, int thickness) {
 void DrawAnnotation(HDC dc, const Annotation& note, RECT canvas, SIZE source) {
     const auto box = ToCanvas(note.bounds, canvas, source);
     if (IsRectEmpty(&box)) return;
+    if (note.tool == Tool::Mask) {
+        // A solid fill, unlike a mosaic, leaves no pixels to reconstruct digits from.
+        FillRect(dc, &box, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        return;
+    }
     if (note.tool == Tool::Box) {
         DrawBox(dc, box, Scaled(note.size, canvas, source));
+        if (!note.text.empty()) {
+            DrawStamp(dc, ToCanvas(BoxStampBounds(note.bounds, note.size, source), canvas, source), note.text, noteColor);
+        }
         return;
     }
     if (note.tool == Tool::Stamp) {
-        DrawStamp(dc, box, note.text);
+        DrawStamp(dc, box, note.text, noteColor);
         return;
     }
     if (note.text.empty()) return;
     auto text = TextBounds(note, canvas, source);
+    // A scaled font can run wider than the box measured at image size; the room keeps the last word off a hidden line.
+    text.right += Scaled(note.size, canvas, source);
     if (HFONT font = AnnotationFont(Scaled(note.size, canvas, source))) {
         const auto original = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, red);
+        SetTextColor(dc, noteColor);
         DrawTextW(dc, note.text.c_str(), static_cast<int>(note.text.size()), &text,
                   DT_NOPREFIX | DT_WORDBREAK | DT_EDITCONTROL);
         SelectObject(dc, original);
@@ -311,13 +363,15 @@ std::unique_ptr<Image> ComposePreview() {
     return image;
 }
 
-bool CopyImage(HWND owner) {
+// keepHistory=false marks the copy so Win+V history skips it; the current clipboard is still replaced.
+bool CopyImage(HWND owner, bool keepHistory = true) {
     const auto annotated = annotations.empty() ? nullptr : ComposePreview();
     if (!annotations.empty() && !annotated) return false;
     const auto* image = annotated ? annotated.get() : latest.get();
     const auto size = ImageSize(*image);
     const size_t bytes = static_cast<size_t>(size.cx) * size.cy * 4;
-    const auto header = image->info.bmiHeader;
+    auto header = image->info.bmiHeader;
+    header.biHeight = size.cy;  // Many apps reject top-down clipboard DIBs, so store rows bottom-up.
     HGLOBAL data = GlobalAlloc(GMEM_MOVEABLE, sizeof(header) + bytes);
     if (!data) return false;
     auto* memory = static_cast<char*>(GlobalLock(data));
@@ -326,35 +380,104 @@ bool CopyImage(HWND owner) {
         return false;
     }
     std::memcpy(memory, &header, sizeof(header));
-    std::memcpy(memory + sizeof(header), image->pixels, bytes);
+    const size_t stride = static_cast<size_t>(size.cx) * 4;
+    const auto* source = static_cast<const BYTE*>(image->pixels);
+    auto* target = reinterpret_cast<BYTE*>(memory + sizeof(header));
+    for (LONG y = 0; y < size.cy; ++y) {
+        std::memcpy(target + (size.cy - 1 - y) * stride, source + y * stride, stride);
+    }
+    // GDI leaves alpha at 0, which apps reading the synthesized CF_DIBV5 paste as fully transparent.
+    for (size_t i = 3; i < bytes; i += 4) target[i] = 0xFF;
     GlobalUnlock(data);
 
     bool copied = false;
     if (OpenClipboard(owner)) {
         copied = EmptyClipboard() && SetClipboardData(CF_DIB, data);
+        if (copied && !keepHistory) {
+            if (HGLOBAL flag = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD))) {
+                auto* value = static_cast<DWORD*>(GlobalLock(flag));
+                if (value) *value = 0;
+                GlobalUnlock(flag);
+                if (!value || !SetClipboardData(RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"), flag)) GlobalFree(flag);
+            }
+        }
         CloseClipboard();
     }
     if (!copied) GlobalFree(data);
     return copied;
 }
 
+void CopyPreview(HWND window) {
+    SetWindowTextW(window, CopyImage(window) ? L"DevezCapture · 복사됨" : L"DevezCapture · 복사 실패");
+}
+
+// Debounced so a burst of edits copies once; skipped while masking so unmasked pixels never reach the clipboard.
+void ScheduleAutoCopy() {
+    if (preview) SetTimer(preview, autoCopyTimer, 300, nullptr);
+}
+
+void StartMasking() {
+    const auto generation = ++maskGeneration;
+    copyAfterMask = saveAfterMask = masking = false;
+    if (!autoMask) return;
+    const auto size = ImageSize(*latest);
+    auto copy = std::make_shared<Image>(size);
+    masking = copy->bitmap != nullptr;
+    if (masking) {
+        std::memcpy(copy->pixels, latest->pixels, static_cast<size_t>(size.cx) * size.cy * 4);
+        try {
+            std::thread([copy, generation, window = preview] {
+                auto* result = new MaskResult{generation, FindSensitiveRects(*copy)};
+                if (!PostMessageW(window, maskFound, 0, reinterpret_cast<LPARAM>(result))) delete result;
+            }).detach();
+        } catch (...) {
+            masking = false;
+        }
+    }
+    if (!masking) SetWindowTextW(preview, L"DevezCapture · 개인정보 자동 가림 실패");
+}
+
+void ApplyMasks(HWND window, std::unique_ptr<MaskResult> result) {
+    if (result->generation != maskGeneration || !masking) return;
+    masking = false;
+    const bool copy = std::exchange(copyAfterMask, false);
+    const bool save = std::exchange(saveAfterMask, false);
+    if (!result->areas) {
+        SetWindowTextW(window, L"DevezCapture · 개인정보 자동 가림 실패 · Windows OCR 언어를 확인하세요");
+    } else {
+        for (const auto& area : *result->areas) {
+            history.push_back({Change::Add, static_cast<int>(annotations.size()), {}});
+            annotations.push_back({area, Tool::Mask, 0, {}});
+        }
+        if (!result->areas->empty()) {
+            const auto title = L"DevezCapture · 개인정보 " + std::to_wstring(result->areas->size()) + L"곳 가림";
+            SetWindowTextW(window, title.c_str());
+            InvalidateRect(window, nullptr, FALSE);
+        }
+    }
+    // The first copy of a capture waits for masking so unmasked pixels never reach the clipboard.
+    if (copy) CopyPreview(window);
+    else CopyImage(window, false);
+    if (save) PostMessageW(window, previewSaveMessage, 0, 0);
+}
+
 void DeleteNote(int index) {
-    HideAnnotationButtons();
     history.push_back({Change::Remove, index, std::move(annotations[index])});
     annotations.erase(annotations.begin() + index);
     selected = -1;
     InvalidateRect(preview, nullptr, FALSE);
+    ScheduleAutoCopy();
 }
 
 void UndoNote() {
     if (history.empty()) return;
-    HideAnnotationButtons();
     auto entry = std::move(history.back());
     history.pop_back();
+    wheelNote = -1;
     const auto at = annotations.begin() + entry.index;
     switch (entry.change) {
     case Change::Add:
-        if (at->tool == Tool::Stamp) --nextStamp;
+        if (at->tool == Tool::Stamp || at->tool == Tool::Box) --nextStamp;
         annotations.erase(at);
         break;
     case Change::Remove: annotations.insert(at, std::move(entry.before)); break;
@@ -362,6 +485,7 @@ void UndoNote() {
     }
     selected = -1;
     InvalidateRect(preview, nullptr, FALSE);
+    ScheduleAutoCopy();
 }
 
 std::wstring EditorText(HWND window) {
@@ -414,6 +538,7 @@ void FinishEditor(bool keep) {
             note.bounds = FitText({editBefore.bounds.left, editBefore.bounds.top}, text, note.size, ImageSize(*latest));
             if (newText || text != editBefore.text || note.size != editBefore.size || !EqualRect(&note.bounds, &editBefore.bounds)) {
                 history.push_back({newText ? Change::Add : Change::Edit, selected, newText ? Annotation{} : editBefore});
+                ScheduleAutoCopy();
             }
             note.text = std::move(text);
         }
@@ -423,7 +548,6 @@ void FinishEditor(bool keep) {
         selected = -1;
     }
     editor = nullptr;
-    editorCaret = nullptr;
     composing = false;
     newText = false;
     wheel = 0;
@@ -432,45 +556,42 @@ void FinishEditor(bool keep) {
     editorFont = nullptr;
     editorFontHeight = 0;
     editBefore = {};
-    if (editorBackground) DeleteObject(editorBackground);
-    editorBackground = nullptr;
     SetWindowTextW(preview, previewTitle);
     InvalidateRect(preview, nullptr, FALSE);
 }
 
 void ReflowEditor();
 
+// Paint the red caret beside the native one: moving a caret window or HideCaret between IME keys dropped jamo.
 void ShowEditorCaret(HWND window) {
-    if (!editorCaret || GetFocus() != window) return;
+    if (GetFocus() != window) return;
     GUITHREADINFO info{};
     info.cbSize = sizeof(info);
-    if (!GetGUIThreadInfo(GetCurrentThreadId(), &info) || info.hwndCaret != window) {
-        ShowWindow(editorCaret, SW_HIDE);
-        return;
-    }
-    if (info.flags & GUI_CARETBLINKING) HideCaret(window);
-    if (!caretLit) {
-        if (IsWindowVisible(editorCaret)) {
-            ShowWindow(editorCaret, SW_HIDE);
-            InvalidateRect(window, &caretBounds, TRUE);
+    RECT bounds{};
+    if (GetGUIThreadInfo(GetCurrentThreadId(), &info) && info.hwndCaret == window) {
+        if (caretLit) {
+            const int width = std::max(1, MulDiv(2, GetDpiForWindow(window), 96));
+            bounds = info.rcCaret;
+            if (bounds.right - bounds.left > width * 2) bounds.left = bounds.right;
+            bounds.right = bounds.left + width;
         }
-        return;
     }
-    const int width = std::max(1, MulDiv(2, GetDpiForWindow(window), 96));
-    RECT bounds = info.rcCaret;
-    if (bounds.right - bounds.left > width * 2) bounds.left = bounds.right;
-    bounds.right = bounds.left + width;
-    if (!EqualRect(&caretBounds, &bounds) || !IsWindowVisible(editorCaret)) {
-        const auto previous = caretBounds;
-        SetWindowPos(editorCaret, nullptr, bounds.left, bounds.top, width, bounds.bottom - bounds.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        caretBounds = bounds;
-        if (!IsRectEmpty(&previous) && !EqualRect(&previous, &bounds)) InvalidateRect(window, &previous, TRUE);
+    if (EqualRect(&caretBounds, &bounds)) return;
+    if (!IsRectEmpty(&caretBounds)) InvalidateRect(window, &caretBounds, TRUE);
+    caretBounds = bounds;
+    if (!IsRectEmpty(&bounds)) InvalidateRect(window, &bounds, FALSE);
+}
+
+void PaintEditorCaret(HWND window) {
+    if (IsRectEmpty(&caretBounds) || GetFocus() != window) return;
+    if (HDC dc = GetDC(window)) {
+        SetDCBrushColor(dc, noteColor);
+        FillRect(dc, &caretBounds, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        ReleaseDC(window, dc);
     }
 }
 
 void RepaintEditor(HWND window) {
-    if (editorCaret) ShowWindow(editorCaret, SW_HIDE);
     if (HDC dc = GetDC(window)) {
         SendMessageW(window, WM_ERASEBKGND, reinterpret_cast<WPARAM>(dc), 0);
         ReleaseDC(window, dc);
@@ -483,21 +604,17 @@ LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     if (message == WM_IME_STARTCOMPOSITION) composing = true;
     if (message == WM_IME_ENDCOMPOSITION) composing = false;
     if (message == WM_MOUSEWHEEL) return SendMessageW(preview, message, wParam, lParam);
-    if (message == WM_MOUSEMOVE) {
-        TrackLeave(window);
-        POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        MapWindowPoints(window, preview, &point, 1);
-        UpdateHover(point);
-    } else if (message == WM_MOUSELEAVE) HoverAtCursor();
+    if (message == editorReflow) {
+        reflowPending = false;
+        ReflowEditor();
+        caretLit = true;
+        ShowEditorCaret(window);
+        RepaintEditor(window);
+        return 0;
+    }
     if (message == WM_SETCURSOR) {
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         return TRUE;
-    }
-    if (message == WM_CTLCOLORSTATIC && reinterpret_cast<HWND>(lParam) == editorCaret) {
-        const auto dc = reinterpret_cast<HDC>(wParam);
-        SetDCBrushColor(dc, red);
-        SetBkColor(dc, red);
-        return reinterpret_cast<LRESULT>(GetStockObject(DC_BRUSH));
     }
     if (message == WM_TIMER && wParam == caretTimer) {
         caretLit = !caretLit;
@@ -511,7 +628,13 @@ LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         case 19: return 0;
         case 22: SendMessageW(window, WM_PASTE, 0, 0); return 0;
         case 24: SendMessageW(window, WM_CUT, 0, 0); return 0;
-        case 26: SendMessageW(window, EM_UNDO, 0, 0); return 0;
+        case 26:
+            // EDIT keeps one undo step that a second Ctrl+Z would redo, so drop it and fall through to layer undo next time.
+            if (SendMessageW(window, EM_CANUNDO, 0, 0)) {
+                SendMessageW(window, EM_UNDO, 0, 0);
+                SendMessageW(window, EM_EMPTYUNDOBUFFER, 0, 0);
+            } else SendMessageW(preview, WM_KEYDOWN, 'Z', 0);
+            return 0;
         }
     }
     if (message == WM_KEYDOWN && wParam == 'S' && GetKeyState(VK_CONTROL) < 0) {
@@ -520,7 +643,9 @@ LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     }
     if (message == WM_KEYDOWN && !composing) {
         if ((wParam == VK_RETURN && GetKeyState(VK_SHIFT) >= 0) || wParam == VK_ESCAPE) {
-            FinishEditor(wParam == VK_RETURN);
+            const bool commit = wParam == VK_RETURN;
+            FinishEditor(commit);
+            if (commit) Select(-1);
             return 0;
         }
     }
@@ -530,13 +655,14 @@ LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     case WM_SETFOCUS: {
         caretLit = true;
         const UINT interval = GetCaretBlinkTime();
-        if (editorCaret && interval != 0 && interval != INFINITE) SetTimer(window, caretTimer, interval, nullptr);
+        if (interval != 0 && interval != INFINITE) SetTimer(window, caretTimer, interval, nullptr);
         ShowEditorCaret(window);
         break;
     }
     case WM_KILLFOCUS:
         KillTimer(window, caretTimer);
-        if (editorCaret) ShowWindow(editorCaret, SW_HIDE);
+        InvalidateRect(window, &caretBounds, TRUE);
+        caretBounds = {};
         break;
     case WM_CHAR:
     case WM_IME_STARTCOMPOSITION:
@@ -548,8 +674,9 @@ LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     case WM_SETTEXT:
     case EM_REPLACESEL:
     case EM_UNDO:
-        ReflowEditor();
-        [[fallthrough]];
+        // Repainting inside an IME message put the next syllable at the start, so reflow afterwards.
+        if (!reflowPending) reflowPending = PostMessageW(window, editorReflow, 0, 0);
+        break;
     case EM_SETSEL:
         caretLit = true;
         ShowEditorCaret(window);
@@ -564,6 +691,9 @@ LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         }
         break;
     case WM_PAINT:
+        ShowEditorCaret(window);
+        PaintEditorCaret(window);
+        break;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONUP:
     case WM_MOUSEMOVE:
@@ -575,34 +705,13 @@ LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
 
 void PaintPreview(HDC dc, HWND window, RECT dirty);
 
-void SetEditorBackground(RECT bounds) {
-    HDC dc = GetDC(preview);
-    HDC buffer = dc ? CreateCompatibleDC(dc) : nullptr;
-    HBITMAP bitmap = buffer ? CreateCompatibleBitmap(dc, bounds.right - bounds.left, bounds.bottom - bounds.top) : nullptr;
-    const auto original = bitmap ? SelectObject(buffer, bitmap) : nullptr;
-    HBRUSH brush = nullptr;
-    if (original) {
-        SetViewportOrgEx(buffer, -bounds.left, -bounds.top, nullptr);
-        PaintPreview(buffer, preview, bounds);
-        SelectObject(buffer, original);
-        brush = CreatePatternBrush(bitmap);
-    }
-    if (bitmap) DeleteObject(bitmap);
-    if (buffer) DeleteDC(buffer);
-    if (dc) ReleaseDC(preview, dc);
-    if (editorBackground) DeleteObject(editorBackground);
-    editorBackground = brush;
-}
-
-void PositionEditor(bool repaintBackground = false) {
+void PositionEditor() {
     if (!editor) return;
     const auto canvas = Canvas(preview);
     if (IsRectEmpty(&canvas)) return;
     const auto size = ImageSize(*latest);
     const auto& note = annotations[selected];
-    const auto bounds = TextBounds(note, canvas, size);
-    const bool moved = !EqualRect(&editorFrame, &bounds);
-    if (moved || repaintBackground) SetEditorBackground(bounds);
+    auto bounds = TextBounds(note, canvas, size);
     const int height = Scaled(note.size, canvas, size);
     if (height != editorFontHeight) {
         if (HFONT font = AnnotationFont(height)) {
@@ -612,7 +721,19 @@ void PositionEditor(bool repaintBackground = false) {
             editorFontHeight = height;
         }
     }
-    if (moved) {
+    // A multiline EDIT even 1px shorter than its lines shrinks its format rect and clips the typed text,
+    // and scaling the box and the font separately can round it that short.
+    if (HDC dc = editorFont ? GetDC(editor) : nullptr) {
+        const auto original = SelectObject(dc, editorFont);
+        TEXTMETRICW metrics{};
+        if (GetTextMetricsW(dc, &metrics)) {
+            const LONG lines = std::max<LONG>(1, static_cast<LONG>(SendMessageW(editor, EM_GETLINECOUNT, 0, 0)));
+            bounds.bottom = std::max(bounds.bottom, bounds.top + lines * metrics.tmHeight);
+        }
+        SelectObject(dc, original);
+        ReleaseDC(editor, dc);
+    }
+    if (!EqualRect(&editorFrame, &bounds)) {
         SetWindowPos(editor, nullptr, bounds.left, bounds.top, std::max(1L, bounds.right - bounds.left),
                      std::max(1L, bounds.bottom - bounds.top), SWP_NOZORDER | SWP_NOACTIVATE);
         editorFrame = bounds;
@@ -623,8 +744,11 @@ void ReflowEditor() {
     if (!editor) return;
     auto& note = annotations[selected];
     const RECT before = editBefore.bounds;
-    const auto fitted = FitText({before.left, before.top}, EditorText(editor), note.size, ImageSize(*latest),
-                                {before.right - before.left, before.bottom - before.top});
+    const auto image = ImageSize(*latest);
+    auto fitted = FitText({before.left, before.top}, EditorText(editor), note.size, image,
+                          {before.right - before.left, before.bottom - before.top});
+    // Leave one character of room so the edit never wraps the next keystroke or IME composition.
+    fitted.right = std::min(image.cx, fitted.right + note.size);
     if (!EqualRect(&fitted, &note.bounds)) {
         note.bounds = fitted;
         InvalidateRect(preview, nullptr, FALSE);
@@ -634,7 +758,6 @@ void ReflowEditor() {
 
 bool OpenEditor(bool adding = false) {
     if (editor || selected < 0 || annotations[selected].tool != Tool::Text) return false;
-    HideAnnotationButtons();
     HWND edit = CreateWindowExW(0, L"EDIT", annotations[selected].text.c_str(),
                                 WS_CHILD | WS_CLIPCHILDREN | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
                                 0, 0, 1, 1, preview, nullptr, GetModuleHandleW(nullptr), nullptr);
@@ -645,10 +768,9 @@ bool OpenEditor(bool adding = false) {
     }
     editor = edit;
     editBefore = annotations[selected];
-    editorCaret = CreateWindowExW(0, L"STATIC", nullptr, WS_CHILD | SS_LEFT,
-                                    0, 0, 1, 1, edit, nullptr, GetModuleHandleW(nullptr), nullptr);
     caretBounds = {};
     editorFrame = {};
+    reflowPending = false;
     newText = adding;
     wheel = 0;
     SendMessageW(edit, EM_SETLIMITTEXT, 4096, 0);
@@ -717,88 +839,120 @@ void UpdateDraft(POINT point, RECT canvas) {
     };
 }
 
-void MoveDraftGuide(HWND window, RECT canvas) {
-    if (paintDraft) return;
-    const bool box = draft.tool == Tool::Box;
-    const LONG thickness = box ? Scaled(draft.size, canvas, ImageSize(*latest)) : 1;
-    paintDraft = !draftGuide.Move(window, draft.bounds, thickness, box ? DragGuide::Box : DragGuide::Text);
+// A dark ring around a white one stays visible on any screenshot, unlike a focus rect.
+void DrawTextFrame(HDC dc, RECT bounds) {
+    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, RGB(32, 32, 32));
+    FrameRect(dc, &bounds, brush);
+    InflateRect(&bounds, -1, -1);
+    SetDCBrushColor(dc, RGB(255, 255, 255));
+    FrameRect(dc, &bounds, brush);
 }
 
-int HitNote(POINT point, Tool tool = Tool::None) {
+// Drags shorter than this on either side count as clicks, so a slight hand shake never draws a border.
+bool DraftBigEnough(RECT bounds, HWND window) {
+    const int least = MulDiv(5, GetDpiForWindow(window), 96);
+    return bounds.right - bounds.left >= least && bounds.bottom - bounds.top >= least;
+}
+
+void MoveDraftGuide(HWND window, RECT canvas) {
+    if (paintDraft) return;
+    if (!DraftBigEnough(draft.bounds, window)) {
+        draftGuide.Clear();
+        return;
+    }
+    const bool box = draft.tool == Tool::Box;
+    const LONG thickness = box ? Scaled(draft.size, canvas, ImageSize(*latest)) : 2;
+    paintDraft = !draftGuide.Move(window, draft.bounds, thickness, box ? DragGuide::Box : DragGuide::Text, noteColor);
+}
+
+constexpr bool HitsNote(RECT bounds, LONG slop, POINT point) {
+    return point.x >= bounds.left - slop && point.x < bounds.right + slop &&
+           point.y >= bounds.top - slop && point.y < bounds.bottom + slop;
+}
+
+static_assert(HitsNote({0, 0, 100, 100}, 3, {-2, 50}) && HitsNote({0, 0, 100, 100}, 3, {50, 50}) &&
+              !HitsNote({0, 0, 100, 100}, 3, {104, 50}));
+
+int HitNote(POINT point, Tool tool = Tool::None, LONG slop = 0) {
     for (int i = static_cast<int>(annotations.size()) - 1; i >= 0; --i) {
         const auto& note = annotations[i];
-        if ((tool == Tool::None || note.tool == tool) && PtInRect(&note.bounds, point)) return i;
+        if ((tool == Tool::None || note.tool == tool) &&
+            HitsNote(note.bounds, slop, point)) return i;
     }
     return -1;
 }
 
-void HideAnnotationButtons() {
-    for (const auto button : annotationButtons) if (button) ShowWindow(button, SW_HIDE);
-    hovered = -1;
-    hoverArea = {};
+int NoteAt(POINT point) {
+    const auto canvas = Canvas(preview);
+    if (!PtInRect(&canvas, point)) return -1;
+    const auto source = ImageSize(*latest);
+    // A band around each note makes thin strokes easy to grab.
+    return HitNote(geometry::ImagePixelAt(point, canvas, source), Tool::None,
+                   MulDiv(UiScale(preview, 10), source.cx, canvas.right - canvas.left));
 }
 
-void PositionAnnotationButtons() {
+// Canvas pixels the selected note's frame and handles sit on.
+RECT SelectionFrame(RECT canvas) {
+    auto frame = ToCanvas(annotations[selected].bounds, canvas, ImageSize(*latest));
+    InflateRect(&frame, 1, 1);
+    return frame;
+}
+
+constexpr RECT HandleRect(RECT frame, int handle, LONG half) {
+    const auto side = handleSides[handle];
+    const LONG x = side.x < 0 ? frame.left : side.x > 0 ? frame.right - 1 : (frame.left + frame.right) / 2;
+    const LONG y = side.y < 0 ? frame.top : side.y > 0 ? frame.bottom - 1 : (frame.top + frame.bottom) / 2;
+    return {x - half, y - half, x + half + 1, y + half + 1};
+}
+
+int HandleAt(POINT point) {
     const auto canvas = Canvas(preview);
-    if (hovered < 0 || IsRectEmpty(&canvas)) return;
-    const auto& note = annotations[hovered];
-    const auto box = ToCanvas(note.bounds, canvas, ImageSize(*latest));
-    auto area = CaptionRect(preview);
-    const LONG title = area.bottom;
-    GetClientRect(preview, &area);
-    area.top = title;
-    const int size = UiScale(preview, 16);
-    if (area.right < 2 * size || area.bottom - area.top < 2 * size) return;
-    const LONG left = std::clamp(box.left - size / 2, 0L, area.right - size * 2);
-    const LONG right = std::clamp(box.right - size / 2, left + size, area.right - size);
-    const LONG top = std::clamp(box.top - size / 2, area.top, area.bottom - size * 2);
-    const LONG bottom = std::clamp(box.bottom - size / 2, top + size, area.bottom - size);
-    const std::array<POINT, 4> points{{{right, top}, {right, bottom}, {left, bottom}, {left, top}}};
-    for (size_t i = 0; i < annotationButtons.size(); ++i) {
-        const auto button = annotationButtons[i];
-        if (!button) continue;
-        if (i == 3 && note.tool != Tool::Text) {
-            ShowWindow(button, SW_HIDE);
-            continue;
-        }
-        if (HRGN circle = CreateEllipticRgn(0, 0, size, size)) {
-            if (!SetWindowRgn(button, circle, FALSE)) DeleteObject(circle);
-        }
-        SetWindowPos(button, HWND_TOP, points[i].x, points[i].y, size, size, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(button, nullptr, FALSE);
+    if (selected < 0 || editor || IsRectEmpty(&canvas)) return -1;
+    const auto frame = SelectionFrame(canvas);
+    for (int i = 0; i < static_cast<int>(handleSides.size()); ++i) {
+        const auto grab = HandleRect(frame, i, UiScale(preview, 5));
+        if (PtInRect(&grab, point)) return i;
     }
-    hoverArea = {left, top, right + size, bottom + size};
+    return -1;
 }
 
-void UpdateHover(POINT point) {
-    if (!preview || draft.tool != Tool::None || adjustment.index >= 0) return;
-    const auto canvas = Canvas(preview);
-    int index = PtInRect(&canvas, point) ? HitNote(geometry::ImagePixelAt(point, canvas, ImageSize(*latest))) : -1;
-    if (editor && index == selected) index = -1;
-    if (index == hovered || (hovered >= 0 && index < hovered && PtInRect(&hoverArea, point))) return;
-    HideAnnotationButtons();
-    if (index >= 0) {
-        hovered = index;
-        PositionAnnotationButtons();
+// Moves only the edges a handle pulls, keeping at least one pixel inside the image.
+constexpr RECT ResizeEdges(RECT bounds, POINT side, LONG dx, LONG dy, SIZE image) {
+    if (side.x < 0) bounds.left = std::clamp(bounds.left + dx, 0L, bounds.right - 1);
+    if (side.x > 0) bounds.right = std::clamp(bounds.right + dx, bounds.left + 1, image.cx);
+    if (side.y < 0) bounds.top = std::clamp(bounds.top + dy, 0L, bounds.bottom - 1);
+    if (side.y > 0) bounds.bottom = std::clamp(bounds.bottom + dy, bounds.top + 1, image.cy);
+    return bounds;
+}
+
+static_assert(ResizeEdges({10, 10, 50, 50}, {-1, 0}, -20, 5, {100, 100}).left == 0 &&
+              ResizeEdges({10, 10, 50, 50}, {-1, 0}, -20, 5, {100, 100}).top == 10 &&
+              ResizeEdges({10, 10, 50, 50}, {1, 1}, 100, -60, {100, 100}).right == 100 &&
+              ResizeEdges({10, 10, 50, 50}, {1, 1}, 100, -60, {100, 100}).bottom == 11);
+
+void Select(int index) {
+    selected = index;
+    wheel = 0;
+    InvalidateRect(preview, nullptr, FALSE);
+}
+
+// Canvas pixels a note can paint, including text that runs past its box and the selection frame.
+RECT NoteArea(const Annotation& note, RECT canvas, SIZE source) {
+    auto area = ToCanvas(note.bounds, canvas, source);
+    if (note.tool == Tool::Box) {
+        const auto stamp = ToCanvas(BoxStampBounds(note.bounds, note.size, source), canvas, source);
+        UnionRect(&area, &area, &stamp);
     }
+    const int room = Scaled(note.size, canvas, source) + UiScale(preview, 8);  // covers the resize handles
+    InflateRect(&area, room, room);
+    return area;
 }
 
-int CommitHoveredEdit() {
-    int index = hovered;
-    const int edited = selected;
-    const auto count = annotations.size();
-    FinishEditor(true);
-    if (annotations.size() < count && index == edited) return -1;
-    if (annotations.size() < count && index > edited) --index;
-    return index;
-}
-
-void BeginAdjustment(POINT point, bool resize) {
-    const int index = CommitHoveredEdit();
+void BeginAdjustment(POINT point, int handle) {
     const auto canvas = Canvas(preview);
-    if (index < 0 || IsRectEmpty(&canvas)) return;
-    adjustment = {index, resize, ToImage(point, canvas, ImageSize(*latest)), annotations[index]};
-    HideAnnotationButtons();
+    if (selected < 0 || IsRectEmpty(&canvas)) return;
+    adjustment = {selected, handle, false, point, ToImage(point, canvas, ImageSize(*latest)), annotations[selected]};
     SetFocus(preview);
     SetCapture(preview);
 }
@@ -806,82 +960,142 @@ void BeginAdjustment(POINT point, bool resize) {
 void UpdateAdjustment(POINT point) {
     const auto canvas = Canvas(preview);
     if (IsRectEmpty(&canvas)) return;
+    if (!adjustment.dragging) {
+        // A click that only selects a note must not nudge it by a pixel.
+        const auto dpi = GetDpiForWindow(preview);
+        if (std::abs(point.x - adjustment.click.x) < GetSystemMetricsForDpi(SM_CXDRAG, dpi) &&
+            std::abs(point.y - adjustment.click.y) < GetSystemMetricsForDpi(SM_CYDRAG, dpi)) return;
+        adjustment.dragging = true;
+    }
     const auto source = ImageSize(*latest);
     const auto position = ToImage(point, canvas, source);
     const LONG dx = position.x - adjustment.start.x;
     const LONG dy = position.y - adjustment.start.y;
-    const auto& before = annotations[adjustment.index];
+    const auto& before = adjustment.before;
     RECT bounds = before.bounds;
     int size = before.size;
-    if (!adjustment.resize) {
+    if (adjustment.handle < 0) {
         OffsetRect(&bounds, std::clamp(dx, -bounds.left, source.cx - bounds.right),
                    std::clamp(dy, -bounds.top, source.cy - bounds.bottom));
-    } else if (before.tool == Tool::Text) {
-        const float horizontal = float(dx) / (bounds.right - bounds.left);
-        const float vertical = float(dy) / (bounds.bottom - bounds.top);
-        const float change = std::abs(horizontal) >= std::abs(vertical) ? horizontal : vertical;
-        size = std::clamp(static_cast<int>(std::lround(size * (1 + change))), 8, 200);
-        bounds = FitText({bounds.left, bounds.top}, before.text, size, source);
-    } else if (before.tool == Tool::Stamp) {
-        const LONG room = std::min(source.cx - bounds.left, source.cy - bounds.top);
-        const LONG delta = std::abs(dx) >= std::abs(dy) ? dx : dy;
-        const LONG diameter = std::clamp<LONG>(bounds.right - bounds.left + delta, std::min(16L, room), std::min(160L, room));
-        size = static_cast<int>(diameter);
-        bounds.right = bounds.left + diameter;
-        bounds.bottom = bounds.top + diameter;
+    } else if (const auto side = handleSides[adjustment.handle];
+               before.tool == Tool::Text || before.tool == Tool::Stamp) {
+        // Text and stamps scale as a whole: pulling the handle outward grows them and the opposite side stays put.
+        const LONG width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+        const float horizontal = float(side.x * dx) / width;
+        const float vertical = float(side.y * dy) / height;
+        const float change = side.y == 0 || (side.x != 0 && std::abs(horizontal) >= std::abs(vertical)) ? horizontal : vertical;
+        if (before.tool == Tool::Text) {
+            size = std::clamp(static_cast<int>(std::lround(size * (1 + change))), 8, 200);
+            bounds = FitText({}, before.text, size, source);
+        } else {
+            const LONG largest = std::min({160L, source.cx, source.cy});
+            const LONG diameter = std::clamp<LONG>(std::lround(width * (1 + change)), std::min(16L, largest), largest);
+            size = static_cast<int>(diameter);
+            bounds = {0, 0, diameter, diameter};
+        }
+        const LONG newWidth = bounds.right, newHeight = bounds.bottom;
+        const auto& old = before.bounds;
+        const LONG left = side.x < 0 ? old.right - newWidth : side.x > 0 ? old.left : (old.left + old.right - newWidth) / 2;
+        const LONG top = side.y < 0 ? old.bottom - newHeight : side.y > 0 ? old.top : (old.top + old.bottom - newHeight) / 2;
+        OffsetRect(&bounds, std::clamp(left, 0L, source.cx - newWidth), std::clamp(top, 0L, source.cy - newHeight));
     } else {
-        bounds.right = std::clamp(bounds.right + dx, bounds.left + 1, source.cx);
-        bounds.bottom = std::clamp(bounds.bottom + dy, bounds.top + 1, source.cy);
+        bounds = ResizeEdges(bounds, side, dx, dy, source);
     }
-    if (!EqualRect(&bounds, &adjustment.value.bounds) || size != adjustment.value.size) {
-        adjustment.value.bounds = bounds;
-        adjustment.value.size = size;
-        draftGuide.Move(preview, ToCanvas(bounds, canvas, source), 1, DragGuide::Text);
-    }
+    auto& note = annotations[adjustment.index];
+    if (EqualRect(&bounds, &note.bounds) && size == note.size) return;
+    RECT dirty = NoteArea(note, canvas, source);
+    note.bounds = bounds;
+    note.size = size;
+    const auto next = NoteArea(note, canvas, source);
+    UnionRect(&dirty, &dirty, &next);
+    InvalidateRect(preview, &dirty, FALSE);
 }
 
 void FinishAdjustment(bool keep) {
     const int index = std::exchange(adjustment.index, -1);
     if (index < 0) return;
-    if (keep) {
-        auto& note = annotations[index];
-        if (!EqualRect(&note.bounds, &adjustment.value.bounds) || note.size != adjustment.value.size) {
-            if (note.size != adjustment.value.size) RememberToolSize(note.tool, adjustment.value.size);
-            history.push_back({Change::Edit, index, std::move(note)});
-            note = std::move(adjustment.value);
-            selected = index;
-            InvalidateRect(preview, nullptr, FALSE);
-            UpdateWindow(preview);
-        }
+    auto& note = annotations[index];
+    auto before = std::exchange(adjustment.before, {});
+    if (!keep) note = std::move(before);
+    else if (!EqualRect(&note.bounds, &before.bounds) || note.size != before.size) {
+        if (note.size != before.size) RememberToolSize(note.tool, note.size);
+        history.push_back({Change::Edit, index, std::move(before)});
+        ScheduleAutoCopy();
     }
-    adjustment.value = {};
-    draftGuide.Clear();
     if (GetCapture() == preview) ReleaseCapture();
+    InvalidateRect(preview, nullptr, FALSE);
+}
+
+// steps 0 re-fits the current zoom after a resize or pan.
+void ZoomAt(HWND window, POINT anchor, int steps) {
+    if (!latest) return;
+    const auto viewport = Viewport(window);
+    const auto image = ImageSize(*latest);
+    const auto fit = geometry::FitImage(image, viewport);
+    const auto view = Canvas(window);
+    if (IsRectEmpty(&fit) || IsRectEmpty(&view)) return;
+    const LONG current = view.right - view.left, fitWidth = fit.right - fit.left;
+    // Down to 1/8 of the fitted size, keeping at least one pixel of height.
+    const LONG smallest = std::max(fitWidth / 8, image.cx / image.cy + 1);
+    LONG width = std::clamp<LONG>(std::lround(current * std::pow(1.25, steps)), std::min(smallest, fitWidth), image.cx * 8);
+    // Stop at the fitted size when a step crosses it, so the default view is always reachable.
+    if ((current < fitWidth && width > fitWidth) || (current > fitWidth && width < fitWidth)) width = fitWidth;
+    zoomView = width == fitWidth ? RECT{} : ZoomView(view, anchor, width, image, viewport);
+    PositionEditor();
+    InvalidateRect(window, nullptr, FALSE);
 }
 
 void PaintPreview(HDC dc, HWND window, RECT dirty) {
-    FillRect(dc, &dirty, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    SetDCBrushColor(dc, emptyArea);
+    FillRect(dc, &dirty, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     PaintTitleBar(dc, window, dirty);
     const auto canvas = Canvas(window);
     if (IsRectEmpty(&canvas)) return;
     const auto size = ImageSize(*latest);
-    SetStretchBltMode(dc, HALFTONE);
+    // A zoomed image is larger than the viewport and must not paint over the title bar.
+    const int state = SaveDC(dc);
+    const auto viewport = Viewport(window);
+    IntersectClipRect(dc, viewport.left, viewport.top, viewport.right, viewport.bottom);
+    // Halftone blurs enlarged pixels, so only use it when shrinking.
+    SetStretchBltMode(dc, canvas.right - canvas.left < size.cx ? HALFTONE : COLORONCOLOR);
     SetBrushOrgEx(dc, 0, 0, nullptr);
     StretchDIBits(dc, canvas.left, canvas.top, canvas.right - canvas.left, canvas.bottom - canvas.top,
                   0, 0, size.cx, size.cy, latest->pixels, &latest->info, DIB_RGB_COLORS, SRCCOPY);
+    // A light capture would otherwise blend into the gray empty area.
+    RECT edge = canvas;
+    InflateRect(&edge, 1, 1);
+    SetDCBrushColor(dc, imageBorder);
+    FrameRect(dc, &edge, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     for (size_t i = 0; i < annotations.size(); ++i) {
         if (!editor || i != static_cast<size_t>(selected)) DrawAnnotation(dc, annotations[i], canvas, size);
     }
+    if (!editor && selected >= 0 && selected < static_cast<int>(annotations.size())) {
+        const auto border = SelectionFrame(canvas);
+        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        // A box already outlines itself, so only other notes get the blue selection frame.
+        if (annotations[selected].tool != Tool::Box) {
+            SetDCBrushColor(dc, selectionFrame);
+            FrameRect(dc, &border, brush);
+        }
+        for (int i = 0; i < static_cast<int>(handleSides.size()); ++i) {
+            const auto handle = HandleRect(border, i, UiScale(window, 3));
+            SetDCBrushColor(dc, RGB(255, 255, 255));
+            FillRect(dc, &handle, brush);
+            SetDCBrushColor(dc, RGB(0, 0, 0));
+            FrameRect(dc, &handle, brush);
+        }
+    }
     if (editor) {
         const auto bounds = ToCanvas(annotations[selected].bounds, canvas, size);
-        if (!IsRectEmpty(&bounds)) DrawFocusRect(dc, &bounds);
+        if (!IsRectEmpty(&bounds)) DrawTextFrame(dc, bounds);
     }
+    RestoreDC(dc, state);
 }
 
 void DrawDraft(HDC dc, HWND window) {
-    if (!paintDraft || IsRectEmpty(&draft.bounds)) return;
+    if (!paintDraft || !DraftBigEnough(draft.bounds, window)) return;
     if (draft.tool == Tool::Box) DrawBox(dc, draft.bounds, Scaled(draft.size, Canvas(window), ImageSize(*latest)));
-    if (draft.tool == Tool::Text) DrawFocusRect(dc, &draft.bounds);
+    if (draft.tool == Tool::Text) DrawTextFrame(dc, draft.bounds);
 }
 
 void PaintBuffered(HDC dc, HWND window, RECT dirty) {
@@ -904,8 +1118,8 @@ void LayoutPreview(HWND window) {
     PositionCaptionButtons(window);
     if (adjustment.index >= 0) FinishAdjustment(false);
     else draftGuide.Clear();
-    HideAnnotationButtons();
-    PositionEditor(true);
+    if (!IsRectEmpty(&zoomView)) ZoomAt(window, {}, 0);
+    PositionEditor();
     InvalidateRect(window, nullptr, FALSE);
 }
 
@@ -915,8 +1129,14 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         captionButtons = {MakeControl(window, minimizeButton, L"최소화"),
                           MakeControl(window, maximizeButton, L"최대화"),
                           MakeControl(window, closeButton, L"닫기")};
-        annotationButtons = {MakeControl(window, deleteButton, L"주석 삭제"), MakeControl(window, resizeButton, L"주석 크기 변경"),
-                             MakeControl(window, moveButton, L"주석 이동"), MakeControl(window, editButton, L"텍스트 수정")};
+        {
+            // The client covers the whole frame, so DWM must draw the Windows 11 corners, border and shadow
+            // (the shadow comes from the one-pixel extended frame set in WM_SIZE).
+            const DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_ROUND;
+            DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+            const COLORREF border = windowBorder;
+            DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, &border, sizeof(border));
+        }
         return 0;
     case WM_NCCALCSIZE:
         if (IsZoomed(window)) {
@@ -950,7 +1170,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             if (left) return HTLEFT;
             if (right) return HTRIGHT;
         }
-        if (point.y < CaptionRect(window).bottom && point.x < client.right - 3 * UiScale(window, 40)) return HTCAPTION;
+        if (point.y < CaptionRect(window).bottom && point.x < client.right - captionCount * UiScale(window, 40)) return HTCAPTION;
         return HTCLIENT;
     }
     case WM_SETTEXT: {
@@ -968,10 +1188,6 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         auto icon = item.CtlID == minimizeButton ? ControlIcon::Minimize :
                           item.CtlID == closeButton ? ControlIcon::Close :
                           IsZoomed(window) ? ControlIcon::Restore : ControlIcon::Maximize;
-        if (item.CtlID >= deleteButton && item.CtlID <= editButton) {
-            constexpr std::array icons{ControlIcon::Delete, ControlIcon::Resize, ControlIcon::Move, ControlIcon::Edit};
-            icon = icons[item.CtlID - deleteButton];
-        }
         DrawControlIcon(item.hDC, item.rcItem, icon, hot, (item.itemState & ODS_SELECTED) != 0, GetDpiForWindow(window));
         return TRUE;
     }
@@ -983,15 +1199,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                 ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
                 SetFocus(window);
                 return 0;
-            case closeButton: DestroyWindow(window); return 0;
-            case deleteButton:
-                if (const int index = CommitHoveredEdit(); index >= 0) DeleteNote(index);
-                SetFocus(window);
-                return 0;
-            case editButton:
-                selected = CommitHoveredEdit();
-                OpenEditor();
-                return 0;
+            case closeButton: ShowWindow(window, SW_HIDE); return 0;  // keep the capture; reopen from the tray menu
             }
         }
         break;
@@ -1004,25 +1212,69 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         EndPaint(window, &paint);
         return 0;
     }
-    case WM_LBUTTONDOWN:
     case WM_RBUTTONDOWN: {
-        if (draft.tool != Tool::None || adjustment.index >= 0) return 0;
-        HideAnnotationButtons();
+        if (draft.tool != Tool::None || adjustment.index >= 0 || panning) return 0;
+        const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        const auto canvas = Canvas(window);
+        if (!PtInRect(&canvas, point)) return 0;
+        FinishEditor(true);
+        Select(-1);
+        dragStart = point;
+        draft = {{}, Tool::Text, fontSize, {}};
+        paintDraft = false;
+        wheel = 0;
+        SetCapture(window);
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        if (draft.tool != Tool::None || adjustment.index >= 0 || panning) return 0;
+        const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         FinishEditor(true);
         const auto canvas = Canvas(window);
-        const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        if (PtInRect(&canvas, point)) {
+        if (GetKeyState(static_cast<int>(textModifier)) < 0) {
+            // Stamp key + click stamps a number, even on top of other notes.
+            Select(-1);
+            if (!PtInRect(&canvas, point)) return 0;
+            const auto source = ImageSize(*latest);
+            const auto anchor = geometry::ImagePixelAt(point, canvas, source);
+            annotations.push_back({StampBounds(anchor, source, stampSize), Tool::Stamp, stampSize, std::to_wstring(nextStamp++)});
+            selected = static_cast<int>(annotations.size()) - 1;
+            history.push_back({Change::Add, selected, {}});
+            ScheduleAutoCopy();
+            InvalidateRect(window, nullptr, FALSE);
+            return 0;
+        }
+        const int handle = HandleAt(point);
+        const int hit = handle >= 0 ? selected : NoteAt(point);
+        Select(hit);
+        if (hit >= 0) BeginAdjustment(point, handle);
+        else if (PtInRect(&canvas, point)) {
             dragStart = point;
-            const bool box = message == WM_LBUTTONDOWN;
-            draft = {{}, box ? Tool::Box : Tool::Text, box ? stroke : fontSize, {}};
+            draft = {{}, Tool::Box, stroke, {}};
             paintDraft = false;
             wheel = 0;
             SetCapture(window);
         }
         return 0;
     }
+    case WM_MBUTTONDOWN:
+        if (!IsRectEmpty(&zoomView) && draft.tool == Tool::None && adjustment.index < 0) {
+            panFrom = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            panning = true;
+            SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            SetCapture(window);
+        }
+        return 0;
+    case WM_MBUTTONUP:
+        if (panning) ReleaseCapture();
+        return 0;
     case WM_MOUSEMOVE:
-        if (adjustment.index >= 0) {
+        if (panning) {
+            const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            OffsetRect(&zoomView, point.x - panFrom.x, point.y - panFrom.y);
+            panFrom = point;
+            ZoomAt(window, point, 0);
+        } else if (adjustment.index >= 0) {
             UpdateAdjustment({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         } else if (draft.tool != Tool::None) {
             const auto canvas = Canvas(window);
@@ -1036,24 +1288,40 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                     InvalidateRect(window, &dirty, FALSE);
                 }
             }
-        } else {
-            TrackLeave(window);
-            UpdateHover({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         }
         return 0;
-    case WM_MOUSELEAVE:
-        HoverAtCursor();
-        return 0;
-    case WM_LBUTTONUP:
-    case WM_RBUTTONUP: {
-        const auto tool = message == WM_LBUTTONUP ? Tool::Box : Tool::Text;
-        if (adjustment.index >= 0 && tool == Tool::Box) {
+    case WM_SETCURSOR:
+        if (reinterpret_cast<HWND>(wParam) == window && LOWORD(lParam) == HTCLIENT &&
+            GetKeyState(static_cast<int>(textModifier)) >= 0) {
+            POINT point{};
+            GetCursorPos(&point);
+            ScreenToClient(window, &point);
+            if (const int handle = HandleAt(point); handle >= 0) {
+                const std::array cursors{IDC_SIZENWSE, IDC_SIZENS, IDC_SIZENESW, IDC_SIZEWE};
+                SetCursor(LoadCursorW(nullptr, cursors[handle % cursors.size()]));
+                return TRUE;
+            }
+            if (const int hit = NoteAt(point); hit >= 0) {
+                SetCursor(LoadCursorW(nullptr, annotations[hit].tool == Tool::Text ? IDC_IBEAM : IDC_SIZEALL));
+                return TRUE;
+            }
+        }
+        break;
+    case WM_SYSCOMMAND:
+        // A lone Alt, the default text key, would open the hidden system menu and swallow the next click.
+        if ((wParam & 0xFFF0) == SC_KEYMENU && lParam == 0) return 0;
+        break;
+    case WM_RBUTTONUP:
+    case WM_LBUTTONUP: {
+        const bool right = message == WM_RBUTTONUP;
+        if (!right && adjustment.index >= 0) {
             UpdateAdjustment({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             FinishAdjustment(true);
-            HoverAtCursor();
             return 0;
         }
-        if (draft.tool == tool) {
+        // Right button draws text and left draws boxes; the other button's release must not end the draft.
+        if (draft.tool == (right ? Tool::Text : Tool::Box)) {
+            const auto tool = draft.tool;
             const auto canvas = Canvas(window);
             UpdateDraft({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, canvas);
             auto note = std::exchange(draft, {});
@@ -1065,10 +1333,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             const auto bounds = note.bounds;
             const auto source = ImageSize(*latest);
             const auto anchor = geometry::ImagePixelAt(dragStart, canvas, source);
-            const auto dpi = GetDpiForWindow(window);
-            const bool valid = !IsRectEmpty(&bounds) &&
-                (bounds.right - bounds.left >= GetSystemMetricsForDpi(SM_CXDRAG, dpi) ||
-                 bounds.bottom - bounds.top >= GetSystemMetricsForDpi(SM_CYDRAG, dpi));
+            const bool valid = DraftBigEnough(bounds, window);
             note.bounds = {};
             if (valid) {
                 const auto start = ToImage({bounds.left, bounds.top}, canvas, source);
@@ -1081,9 +1346,6 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             if (!valid && tool == Tool::Text && selected < 0) {
                 note.bounds = FitText(anchor, {}, note.size, source, {160, 0});
             }
-            if (!valid && tool == Tool::Box && selected < 0) {
-                note = {StampBounds(anchor, source, stampSize), Tool::Stamp, stampSize, std::to_wstring(nextStamp++)};
-            }
             const bool adding = !IsRectEmpty(&note.bounds);
             if (adding) {
                 annotations.push_back(std::move(note));
@@ -1095,18 +1357,23 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                     selected = -1;
                 }
             } else if (adding) {
+                annotations[selected].text = std::to_wstring(nextStamp++);
                 history.push_back({Change::Add, selected, {}});
+                ScheduleAutoCopy();
             }
             InvalidateRect(window, nullptr, FALSE);
             UpdateWindow(window);
             draftGuide.Clear();
-            if (tool == Tool::Box) UpdateHover({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         }
         return 0;
     }
     case WM_LBUTTONDBLCLK:
+        // The first click selected the note; double-clicking that same text opens it for editing.
+        if (!editor && adjustment.index < 0 && draft.tool == Tool::None && selected >= 0 &&
+            NoteAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) == selected) OpenEditor();
         return 0;
     case WM_CAPTURECHANGED:
+        panning = false;
         if (adjustment.index >= 0) FinishAdjustment(false);
         if (draft.tool != Tool::None) {
             draft = {};
@@ -1115,49 +1382,66 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         return 0;
     case WM_MOUSEWHEEL: {
-        if (adjustment.index >= 0) return 0;
+        if (adjustment.index >= 0 || panning) return 0;
+        if (GET_KEYSTATE_WPARAM(wParam) & MK_CONTROL) {
+            if (draft.tool != Tool::None) return 0;
+            wheel += GET_WHEEL_DELTA_WPARAM(wParam);
+            const int steps = wheel / WHEEL_DELTA;
+            wheel %= WHEEL_DELTA;
+            POINT anchor{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(window, &anchor);
+            if (steps) ZoomAt(window, anchor, steps);
+            return 0;
+        }
+        auto* note = draft.tool != Tool::None ? &draft : (selected >= 0 ? &annotations[selected] : nullptr);
+        if (!note || note->tool == Tool::Mask) return 0;
         wheel += GET_WHEEL_DELTA_WPARAM(wParam);
         const int steps = wheel / WHEEL_DELTA;
         wheel %= WHEEL_DELTA;
         if (!steps) return 0;
-        const int index = !editor && hovered >= 0 ? hovered : selected;
-        auto* note = draft.tool != Tool::None ? &draft : (index >= 0 ? &annotations[index] : nullptr);
-        const bool text = note && note->tool == Tool::Text;
-        const bool stamp = note && note->tool == Tool::Stamp;
-        const int setting = stamp ? stampSize : (text ? fontSize : stroke);
-        const int current = note ? note->size : setting;
-        const int size = stamp ? std::clamp(current + 4 * steps, 16, 160) : WheelSize(text, current, steps);
-        if (note) {
-            note->size = size;
-            if (stamp) {
-                const auto& old = note->bounds;
-                const POINT center{old.left + (old.right - old.left) / 2, old.top + (old.bottom - old.top) / 2};
-                note->bounds = StampBounds(center, ImageSize(*latest), size);
-            } else if (text && !editor && draft.tool == Tool::None) {
-                note->bounds = FitText({note->bounds.left, note->bounds.top}, note->text, size, ImageSize(*latest));
-            }
+        const bool text = note->tool == Tool::Text;
+        const bool stamp = note->tool == Tool::Stamp;
+        const int size = stamp ? std::clamp(note->size + 4 * steps, 16, 160) : WheelSize(text, note->size, steps);
+        if (size == note->size) return 0;
+        // One undo step per run of notches on the same note; the editor records its own change on finish.
+        if (note != &draft && !editor && (wheelNote != selected || wheelHistory != history.size())) {
+            history.push_back({Change::Edit, selected, *note});
+            wheelNote = selected;
+            wheelHistory = history.size();
         }
-        RememberToolSize(note ? note->tool : Tool::Box, size);
+        note->size = size;
+        if (stamp) {
+            const auto& old = note->bounds;
+            const POINT center{old.left + (old.right - old.left) / 2, old.top + (old.bottom - old.top) / 2};
+            note->bounds = StampBounds(center, ImageSize(*latest), size);
+        } else if (text && !editor && draft.tool == Tool::None) {
+            note->bounds = FitText({note->bounds.left, note->bounds.top}, note->text, size, ImageSize(*latest));
+        }
+        RememberToolSize(note->tool, size);
+        if (note != &draft && !editor) ScheduleAutoCopy();
         if (draft.tool == Tool::Box) MoveDraftGuide(window, Canvas(window));
         if (draft.tool == Tool::None || paintDraft) {
             ReflowEditor();
-            PositionAnnotationButtons();
             InvalidateRect(window, nullptr, FALSE);
         }
         return 0;
     }
     case WM_CTLCOLOREDIT: {
         const auto dc = reinterpret_cast<HDC>(wParam);
-        SetTextColor(dc, red);
-        SetBkMode(dc, TRANSPARENT);
-        SetBrushOrgEx(dc, 0, 0, nullptr);
-        return editorBackground ? reinterpret_cast<LRESULT>(editorBackground) :
-                                  reinterpret_cast<LRESULT>(GetStockObject(HOLLOW_BRUSH));
+        // A white box makes the text being typed readable on any screenshot.
+        SetTextColor(dc, noteColor);
+        SetBkColor(dc, RGB(255, 255, 255));
+        return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
     }
     case WM_KEYDOWN:
         if (wParam == VK_ESCAPE) {
             if (adjustment.index >= 0) FinishAdjustment(false);
+            else if (selected >= 0) Select(-1);
             else DestroyWindow(window);
+            return 0;
+        }
+        if (wParam == VK_DELETE && selected >= 0 && adjustment.index < 0) {
+            DeleteNote(selected);
             return 0;
         }
         if (wParam == VK_RETURN) {
@@ -1171,33 +1455,52 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         if (wParam == 'Z') {
             if (adjustment.index >= 0) FinishAdjustment(false);
+            // Discarding an empty new text box is the undo step itself; it leaves no history entry to pop.
+            const bool discarded = editor && newText && GetWindowTextLengthW(editor) == 0;
             FinishEditor(true);
-            UndoNote();
+            if (!discarded) UndoNote();
             return 0;
         }
         if (wParam == 'C' && latest) {
             FinishEditor(true);
-            if (CopyImage(window)) {
-                DestroyWindow(window);
-                NotifyPreviewCopied();
-            } else SetWindowTextW(window, L"Devez Capture · 복사 실패");
+            if (masking) {
+                copyAfterMask = true;
+                SetWindowTextW(window, L"DevezCapture · 개인정보를 가린 뒤 복사합니다…");
+            } else CopyPreview(window);
             return 0;
         }
         break;
+    case WM_TIMER:
+        if (wParam != autoCopyTimer) break;
+        KillTimer(window, autoCopyTimer);
+        if (!masking && latest) CopyImage(window, false);
+        return 0;
+    case maskFound:
+        ApplyMasks(window, std::unique_ptr<MaskResult>(reinterpret_cast<MaskResult*>(lParam)));
+        return 0;
     case previewSaveMessage: {
         if (!latest || !IsWindowEnabled(window)) return 0;
+        if (masking) {
+            saveAfterMask = true;
+            SetWindowTextW(window, L"DevezCapture · 개인정보를 가린 뒤 저장합니다…");
+            return 0;
+        }
         const HWND editing = editor;
         const auto snapshot = ComposePreview();
         const HRESULT result = snapshot ? SavePngAs(window, *snapshot) : E_OUTOFMEMORY;
         if (window == preview && result != HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
-            SetWindowTextW(window, SUCCEEDED(result) ? L"Devez Capture · PNG 저장됨" : L"Devez Capture · PNG 저장 실패");
+            SetWindowTextW(window, SUCCEEDED(result) ? L"DevezCapture · PNG 저장됨" : L"DevezCapture · PNG 저장 실패");
         }
         if (editing && editing == editor && GetForegroundWindow() == window) SetFocus(editing);
         return 0;
     }
-    case WM_SIZE:
+    case WM_SIZE: {
+        // Maximized windows lose the DWM border that covers the 1px shadow frame, so it showed as a white top line.
+        const MARGINS shadow{0, 0, wParam == SIZE_MAXIMIZED ? 0 : 1, 0};
+        DwmExtendFrameIntoClientArea(window, &shadow);
         LayoutPreview(window);
         return 0;
+    }
     case WM_EXITSIZEMOVE:
         RememberBounds(window);
         return 0;
@@ -1220,7 +1523,6 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         break;
     case WM_SHOWWINDOW:
         if (!wParam) {
-            HideAnnotationButtons();
             if (adjustment.index >= 0) FinishAdjustment(false);
             if (draft.tool != Tool::None) {
                 draftGuide.Clear();
@@ -1233,20 +1535,61 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         RememberBounds(window);
         FinishEditor(false);
         FinishAdjustment(false);
-        HideAnnotationButtons();
+        if (KillTimer(window, autoCopyTimer) && !masking) CopyImage(window, false);
         preview = nullptr;
         latest.reset();
+        ++maskGeneration;
+        masking = false;
+        for (MSG pending{}; PeekMessageW(&pending, window, maskFound, maskFound, PM_REMOVE);) {
+            delete reinterpret_cast<MaskResult*>(pending.lParam);
+        }
         annotations.clear();
         history.clear();
         selected = -1;
         draft = {};
         draftGuide.Clear();
         captionButtons = {};
-        annotationButtons = {};
         return 0;
     }
     return DefWindowProcW(window, message, wParam, lParam);
 }
+}
+
+void ChooseAnnotationColor(HWND owner) {
+    static COLORREF custom[16]{};
+    CHOOSECOLORW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = owner;
+    dialog.rgbResult = noteColor;
+    dialog.lpCustColors = custom;
+    dialog.Flags = CC_RGBINIT | CC_FULLOPEN;
+    if (!ChooseColorW(&dialog)) return;
+    noteColor = dialog.rgbResult;
+    const DWORD value = dialog.rgbResult;
+    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, colorKey, REG_DWORD, &value, sizeof(value));
+    if (preview) InvalidateRect(preview, nullptr, FALSE);
+    if (editor) InvalidateRect(editor, nullptr, TRUE);
+}
+
+bool AutoMaskEnabled() { return autoMask; }
+
+// Applies from the next capture; a preview already being masked finishes.
+void SetAutoMask(bool on) {
+    autoMask = on;
+    const DWORD value = on;
+    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, autoMaskKey, REG_DWORD, &value, sizeof(value));
+}
+
+UINT TextKey() { return textModifier; }
+
+void SetTextKey(UINT key) {
+    textModifier = key;
+    const DWORD value = key;
+    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, textModifierKey, REG_DWORD, &value, sizeof(value));
+    if (preview) {
+        const auto title = CaptionRect(preview);
+        InvalidateRect(preview, &title, FALSE);
+    }
 }
 
 bool RegisterPreview(HINSTANCE instance) {
@@ -1263,6 +1606,16 @@ bool RegisterPreview(HINSTANCE instance) {
     bytes = sizeof(value);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, stampKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
         value >= 16 && value <= 160) stampSize = static_cast<int>(value);
+    bytes = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, autoMaskKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS) {
+        autoMask = value != 0;
+    }
+    bytes = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, textModifierKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
+        (value == VK_MENU || value == VK_CONTROL || value == VK_SHIFT)) textModifier = value;
+    bytes = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, colorKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
+        value <= 0xffffff) noteColor = value;
     WNDCLASSW type{};
     type.style = CS_DBLCLKS;
     type.hInstance = instance;
@@ -1283,9 +1636,10 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
     }
     FinishEditor(false);
     FinishAdjustment(false);
-    HideAnnotationButtons();
     annotations.clear();
     history.clear();
+    wheelNote = -1;
+    zoomView = {};
     nextStamp = 1;
     selected = -1;
     draft = {};
@@ -1293,9 +1647,18 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
     if (GetCapture() == preview) ReleaseCapture();
     latest = std::move(image);
     SetWindowTextW(preview, previewTitle);
+    StartMasking();
+    if (!masking) CopyImage(preview, false);
     ShowWindow(preview, IsIconic(preview) ? SW_RESTORE : SW_SHOW);
     KeepPreviewReachable(preview);
+    // 포그라운드 잠금으로 SetForegroundWindow가 무시되면 창이 뒤에 남으므로 Z순서를 강제로 올리고 입력을 잠시 연결한다.
+    SetWindowPos(preview, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    SetWindowPos(preview, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+    const auto foreground = GetWindowThreadProcessId(GetForegroundWindow(), nullptr);
+    const auto current = GetCurrentThreadId();
+    const bool attached = foreground && foreground != current && AttachThreadInput(current, foreground, TRUE);
     SetForegroundWindow(preview);
+    if (attached) AttachThreadInput(current, foreground, FALSE);
     RedrawWindow(preview, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
     return true;
 }

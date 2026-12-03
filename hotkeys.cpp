@@ -73,12 +73,26 @@ const wchar_t* ApplyChords(HWND host, const Chords& next) {
     return nullptr;
 }
 
+// Windows sends Print Screen only as a key-up, which the hotkey control ignores, so record it here.
+LRESULT CALLBACK HotkeyFieldProc(HWND field, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wParam == VK_SNAPSHOT) {
+        BYTE modifiers = 0;
+        if (GetKeyState(VK_CONTROL) < 0) modifiers |= HOTKEYF_CONTROL;
+        if (GetKeyState(VK_SHIFT) < 0) modifiers |= HOTKEYF_SHIFT;
+        if (GetKeyState(VK_MENU) < 0) modifiers |= HOTKEYF_ALT;
+        SendMessageW(field, HKM_SETHOTKEY, MAKEWORD(VK_SNAPSHOT, modifiers), 0);
+        return 0;
+    }
+    return DefSubclassProc(field, message, wParam, lParam);
+}
+
 INT_PTR CALLBACK HotkeyDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
     switch (message) {
     case WM_INITDIALOG:
         settings = dialog;
         for (int i = 0; i < static_cast<int>(chords.size()); ++i) {
             SendDlgItemMessageW(dialog, IDC_HOTKEY_FIRST + i, HKM_SETHOTKEY, chords[i], 0);
+            SetWindowSubclass(GetDlgItem(dialog, IDC_HOTKEY_FIRST + i), HotkeyFieldProc, 1, 0);
         }
         return TRUE;
     case WM_COMMAND:

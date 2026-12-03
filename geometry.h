@@ -26,8 +26,9 @@ constexpr RECT FitImage(SIZE image, RECT viewport) {
     const LONG availableHeight = viewport.bottom - viewport.top;
     if (availableWidth <= 0 || availableHeight <= 0 || image.cx <= 0 || image.cy <= 0) return {};
     const bool fitWidth = static_cast<long long>(availableWidth) * image.cy <= static_cast<long long>(availableHeight) * image.cx;
-    const LONG width = fitWidth ? availableWidth : std::max(1L, static_cast<LONG>(static_cast<long long>(image.cx) * availableHeight / image.cy));
-    const LONG height = fitWidth ? std::max(1L, static_cast<LONG>(static_cast<long long>(image.cy) * availableWidth / image.cx)) : availableHeight;
+    // Shrink to fit but never enlarge: stretching captured pixels blurs them.
+    const LONG width = std::min(image.cx, fitWidth ? availableWidth : std::max(1L, static_cast<LONG>(static_cast<long long>(image.cx) * availableHeight / image.cy)));
+    const LONG height = std::min(image.cy, fitWidth ? std::max(1L, static_cast<LONG>(static_cast<long long>(image.cy) * availableWidth / image.cx)) : availableHeight);
     const LONG left = viewport.left + (availableWidth - width) / 2;
     const LONG top = viewport.top + (availableHeight - height) / 2;
     return {left, top, left + width, top + height};

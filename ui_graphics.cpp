@@ -3,9 +3,12 @@
 #include "resource.h"
 
 #include <algorithm>
+#include <array>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <string>
+#include <vector>
 #include <objidl.h>
 #include <gdiplus.h>
 #include <shobjidl.h>
@@ -52,9 +55,9 @@ void ReleaseAppFont() {
     if (privateFont) RemoveFontMemResourceEx(privateFont);
 }
 
-HFONT AppFont(int height) {
+HFONT AppFont(int height, DWORD quality) {
     return CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Pretendard");
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, quality, DEFAULT_PITCH, L"Pretendard");
 }
 
 bool WritePng(const ::Image& image, const wchar_t* path) {
@@ -117,7 +120,7 @@ HRESULT SavePngAs(HWND owner, const ::Image& image) {
     return result;
 }
 
-void DrawStamp(HDC dc, RECT bounds, std::wstring_view number) {
+void DrawStamp(HDC dc, RECT bounds, std::wstring_view number, COLORREF color) {
     if (!StartGraphics()) return;
     POINT origin{};
     SetViewportOrgEx(dc, 0, 0, &origin);
@@ -128,7 +131,7 @@ void DrawStamp(HDC dc, RECT bounds, std::wstring_view number) {
         graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
         const float width = float(bounds.right - bounds.left);
         const float height = float(bounds.bottom - bounds.top);
-        const SolidBrush fill(Color(255, 255, 0, 0));
+        const SolidBrush fill(Color(255, GetRValue(color), GetGValue(color), GetBValue(color)));
         graphics.FillEllipse(&fill, float(bounds.left), float(bounds.top), width, height);
 
         if (family && width > 1 && height > 1) {
@@ -142,8 +145,10 @@ void DrawStamp(HDC dc, RECT bounds, std::wstring_view number) {
                 transform.Translate(float(bounds.left) + width / 2 - (ink.X + ink.Width / 2),
                                     float(bounds.top) + height / 2 - (ink.Y + ink.Height / 2));
                 glyph.Transform(&transform);
-                const SolidBrush white(Color(255, 255, 255, 255));
-                graphics.FillPath(&white, &glyph);
+                // Keep the number readable when a light stamp color is chosen.
+                const bool light = 299 * GetRValue(color) + 587 * GetGValue(color) + 114 * GetBValue(color) > 186000;
+                const SolidBrush numberInk(light ? Color(255, 32, 32, 32) : Color(255, 255, 255, 255));
+                graphics.FillPath(&numberInk, &glyph);
             }
         }
     }
@@ -157,69 +162,41 @@ void DrawControlIcon(HDC dc, RECT bounds, ControlIcon icon, bool hot, bool press
     const float scale = float(dpi) / 96.0f;
     const float width = float(bounds.right - bounds.left);
     const float height = float(bounds.bottom - bounds.top);
-    const float x = float(bounds.left) + width / 2;
-    const float y = float(bounds.top) + height / 2;
-    const bool handle = icon >= ControlIcon::Delete;
-    if (handle) {
-        const SolidBrush fill(hot || pressed ? Color(255, 86, 88, 94) : Color(255, 56, 58, 64));
-        graphics.FillEllipse(&fill, float(bounds.left), float(bounds.top), width, height);
-    } else {
-        const SolidBrush fill(icon == ControlIcon::Close && (hot || pressed) ? Color(255, 220, 52, 52) :
-                              pressed ? Color(255, 65, 65, 65) : hot ? Color(255, 51, 51, 51) : Color(255, 31, 31, 31));
-        graphics.FillRectangle(&fill, float(bounds.left), float(bounds.top), width, height);
-    }
-    Pen pen(hot || handle ? Color(255, 245, 245, 245) : Color(255, 180, 180, 180), 1.15f * scale);
-    pen.SetStartCap(LineCapRound);
-    pen.SetEndCap(LineCapRound);
-    const auto line = [&](float x1, float y1, float x2, float y2) {
-        graphics.DrawLine(&pen, x + x1 * scale, y + y1 * scale, x + x2 * scale, y + y2 * scale);
+    // Caption buttons follow the Windows 11 glyphs: flat fill, 10px pixel-aligned 1px strokes.
+    graphics.SetSmoothingMode(SmoothingModeNone);
+    const SolidBrush fill(icon == ControlIcon::Close && (hot || pressed) ? Color(255, 196, 43, 28) :
+                          pressed ? Color(255, 218, 218, 218) : hot ? Color(255, 229, 229, 229) : Color(255, 243, 243, 243));
+    graphics.FillRectangle(&fill, INT(bounds.left), INT(bounds.top), INT(width), INT(height));
+    const INT stroke = std::max(1, INT(scale + 0.5f));
+    const INT half = INT(5 * scale + 0.5f);
+    const INT cx = bounds.left + INT(width) / 2, cy = bounds.top + INT(height) / 2;
+    const SolidBrush ink(icon == ControlIcon::Close && (hot || pressed) ? Color(255, 255, 255, 255) : Color(255, 27, 27, 27));
+    const auto frame = [&](INT left, INT top, INT size) {
+        graphics.FillRectangle(&ink, left, top, size, stroke);
+        graphics.FillRectangle(&ink, left, top + size - stroke, size, stroke);
+        graphics.FillRectangle(&ink, left, top, stroke, size);
+        graphics.FillRectangle(&ink, left + size - stroke, top, stroke, size);
     };
     switch (icon) {
-    case ControlIcon::Minimize: line(-4, 0, 4, 0); break;
-    case ControlIcon::Maximize:
-        pen.SetWidth(1.4f * scale);
-        graphics.DrawRectangle(&pen, x - 4 * scale, y - 4 * scale, 8 * scale, 8 * scale);
-        break;
+    case ControlIcon::Minimize: graphics.FillRectangle(&ink, cx - half, cy, 2 * half, stroke); break;
+    case ControlIcon::Maximize: frame(cx - half, cy - half, 2 * half); break;
     case ControlIcon::Restore: {
-        const float unit = 11 * scale / 20;
-        const auto px = [&](float value) { return x + (value - 12) * unit; };
-        const auto py = [&](float value) { return y + (value - 12) * unit; };
-        const float arc = 4 * unit;
-        GraphicsPath front;
-        front.AddArc(px(9), py(9), arc, arc, 180, 90);
-        front.AddArc(px(18), py(9), arc, arc, 270, 90);
-        front.AddArc(px(18), py(18), arc, arc, 0, 90);
-        front.AddArc(px(9), py(18), arc, arc, 90, 90);
-        front.CloseFigure();
-        GraphicsPath back;
-        back.AddLine(px(5), py(15), px(4), py(15));
-        back.AddArc(px(2), py(11), arc, arc, 90, 90);
-        back.AddArc(px(2), py(2), arc, arc, 180, 90);
-        back.AddArc(px(11), py(2), arc, arc, 270, 90);
-        back.AddLine(px(15), py(4), px(15), py(5));
-        pen.SetWidth(1.4f * scale);
-        graphics.DrawPath(&pen, &back);
-        graphics.DrawPath(&pen, &front);
+        const INT gap = 2 * stroke;
+        const INT size = 2 * half - gap;
+        frame(cx - half, cy - half + gap, size);
+        graphics.FillRectangle(&ink, cx - half + gap, cy - half, size, stroke);
+        graphics.FillRectangle(&ink, cx + half - stroke, cy - half, stroke, size);
         break;
     }
-    case ControlIcon::Close:
-    case ControlIcon::Delete:
-        line(-3.4f, -3.4f, 3.4f, 3.4f);
-        line(3.4f, -3.4f, -3.4f, 3.4f);
+    case ControlIcon::Close: {
+        graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
+        const Pen cross(&ink, float(stroke));
+        const float l = float(cx - half), t = float(cy - half), r = float(cx + half), b = float(cy + half);
+        graphics.DrawLine(&cross, l, t, r, b);
+        graphics.DrawLine(&cross, r, t, l, b);
         break;
-    case ControlIcon::Move:
-        line(-4, 0, 4, 0); line(0, -4, 0, 4);
-        line(-4, 0, -2, -2); line(-4, 0, -2, 2);
-        line(4, 0, 2, -2); line(4, 0, 2, 2);
-        break;
-    case ControlIcon::Resize:
-        line(-3.4f, -3.4f, 3.4f, 3.4f);
-        line(3.4f, 0, 3.4f, 3.4f); line(0, 3.4f, 3.4f, 3.4f);
-        line(-3.4f, 0, -3.4f, -3.4f); line(0, -3.4f, -3.4f, -3.4f);
-        break;
-    case ControlIcon::Edit:
-        line(-3.5f, 3.5f, 2.5f, -2.5f); line(-3.5f, 3.5f, -0.6f, 3.5f);
-        line(0.2f, -0.2f, 3.5f, 3.1f);
-        break;
+    }
+    default: break;
     }
 }

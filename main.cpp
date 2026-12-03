@@ -6,6 +6,7 @@
 #include "resource.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <dwmapi.h>
 #include <future>
@@ -22,6 +23,10 @@ constexpr UINT windowReady = WM_APP + 2;
 constexpr UINT quitCommand = 4;
 constexpr UINT settingsCommand = 5;
 constexpr UINT helpCommand = 6;
+constexpr UINT colorCommand = 7;
+constexpr UINT previewCommand = 8;
+constexpr UINT maskCommand = 10;
+constexpr UINT textCommand = 11;  // 11, 12, 13: textKeys order
 constexpr COLORREF selectionClear = RGB(255, 0, 255);
 constexpr LONG selectionStroke = 2;
 constexpr LONG highlightStroke = 3;
@@ -40,11 +45,14 @@ Mode selectionMode;
 RECT selectionDesktop;
 RECT outline;
 DragOutline selectionGuide;
+DragOutline selectionShade;
 POINT dragStart;
 POINT windowAnchor;
 bool dragging;
 bool paintSelection;
+bool previewWasVisible;
 std::future<std::unique_ptr<Image>> windowImage;
+std::unique_ptr<Image> backdrop;  // screen before the window selector, for a contrasting highlight
 
 RECT VirtualDesktop() {
     const LONG x = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -105,7 +113,7 @@ void Notify(const wchar_t* message, DWORD flags = NIIF_WARNING) {
 }
 
 void RestorePreview() {
-    if (preview) ShowWindow(preview, SW_SHOWNOACTIVATE);
+    if (preview && previewWasVisible) ShowWindow(preview, SW_SHOWNOACTIVATE);
 }
 
 void ShowResult(std::unique_ptr<Image> image, POINT anchor) {
@@ -127,7 +135,9 @@ void CloseSelector() {
     dragging = false;
     paintSelection = false;
     outline = {};
+    backdrop.reset();
     selectionGuide.Clear();
+    selectionShade.Clear();
     if (window) DestroyWindow(window);
 }
 
@@ -148,6 +158,7 @@ struct WindowTarget {
     POINT point;
     HWND window{};
     RECT bounds{};
+    bool part{};  // bounds is a control inside window, captured from the screen
 };
 
 BOOL CALLBACK FindTarget(HWND window, LPARAM parameter) {
@@ -169,9 +180,30 @@ BOOL CALLBACK FindTarget(HWND window, LPARAM parameter) {
     return FALSE;
 }
 
+// Deepest visible child window under point, like a WebView or control host inside the window.
+RECT PartAt(HWND window, POINT point) {
+    for (;;) {
+        POINT local = point;
+        ScreenToClient(window, &local);
+        HWND child = ChildWindowFromPointEx(window, local, CWP_SKIPINVISIBLE | CWP_SKIPTRANSPARENT);
+        if (!child || child == window) break;
+        window = child;
+    }
+    RECT bounds{};
+    GetWindowRect(window, &bounds);
+    return bounds;
+}
+
 WindowTarget TargetAt(POINT point) {
     WindowTarget target{point};
     EnumWindows(FindTarget, reinterpret_cast<LPARAM>(&target));
+    if (!target.window) return target;
+    RECT part = PartAt(target.window, point);
+    IntersectRect(&part, &part, &target.bounds);
+    if (!IsRectEmpty(&part) && !EqualRect(&part, &target.bounds)) {
+        target.bounds = part;
+        target.part = true;
+    }
     return target;
 }
 
@@ -191,19 +223,46 @@ void CaptureAt(HWND target, POINT point) {
     }
 }
 
+// One color for the whole ring: red over a light backdrop, cyan over a dark one.
+COLORREF RingColor(RECT ring) {
+    if (!backdrop) return RGB(255, 149, 63);
+    const LONG width = backdrop->info.bmiHeader.biWidth, height = -backdrop->info.bmiHeader.biHeight;
+    const RECT image{0, 0, width, height};
+    IntersectRect(&ring, &ring, &image);
+    const auto* pixels = static_cast<const DWORD*>(backdrop->pixels);
+    ULONGLONG total = 0, count = 0;
+    for (LONG y = ring.top; y < ring.bottom; ++y) {
+        const bool edgeRow = y - ring.top < highlightStroke || ring.bottom - y <= highlightStroke;
+        for (LONG x = ring.left; x < ring.right; ++x) {
+            if (!edgeRow && x - ring.left >= highlightStroke && ring.right - x > highlightStroke) {
+                x = ring.right - highlightStroke - 1;  // skip the inside of the ring
+                continue;
+            }
+            const DWORD p = pixels[static_cast<size_t>(y) * width + x];
+            total += ((p >> 16 & 0xff) * 299 + (p >> 8 & 0xff) * 587 + (p & 0xff) * 114) / 1000;
+            ++count;
+        }
+    }
+    return count && total / count < 128 ? RGB(0, 255, 255) : RGB(255, 0, 0);
+}
+
 void ShowSelection(HWND window, RECT next) {
     RECT client{};
     GetClientRect(window, &client);
     IntersectRect(&next, &next, &client);
     if (EqualRect(&outline, &next)) return;
     const bool area = selectionMode == Mode::Area;
+    // Window mode cannot cut a hole in the selector (holes pass clicks through), so a click-through shade dims instead.
     if (!paintSelection && ((area && !SetWindowCutout(window, client, next)) ||
+        (!area && !selectionShade.Move(window, next, 0, DragGuide::Shade)) ||
         !selectionGuide.Move(window, next, area ? selectionStroke : highlightStroke,
-                             area ? DragGuide::Selection : DragGuide::Window))) {
+                             area ? DragGuide::Selection : DragGuide::Window, area ? RGB(255, 0, 0) : RingColor(next)))) {
         selectionGuide.Clear();
+        selectionShade.Clear();
         paintSelection = true;
         if (area) SetWindowRgn(window, nullptr, TRUE);
     }
+    if (!area) SetLayeredWindowAttributes(window, selectionClear, paintSelection ? 84 : 1, LWA_ALPHA | LWA_COLORKEY);
     if (paintSelection) {
         RECT dirty{};
         UnionRect(&dirty, &outline, &next);
@@ -246,6 +305,12 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         EndPaint(window, &paint);
         return 0;
     }
+    case WM_SETCURSOR:
+        if (selectionMode == Mode::Window && LOWORD(lParam) == HTCLIENT) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+        }
+        break;
     case WM_LBUTTONDOWN:
         if (selectionMode == Mode::Area) {
             dragStart = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
@@ -267,9 +332,14 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         POINT screen = local;
         ClientToScreen(window, &screen);
         if (selectionMode == Mode::Window) {
-            const auto target = TargetAt(screen).window;
+            const auto target = TargetAt(screen);
             CloseSelector();
-            CaptureAt(target, screen);
+            if (target.part) {
+                DwmFlush();
+                ShowResult(CaptureDesktop(target.bounds), screen);
+            } else {
+                CaptureAt(target.window, screen);
+            }
         } else if (dragging) {
             const auto bounds = geometry::DesktopSelection(selectionDesktop, dragStart, local);
             CloseSelector();
@@ -306,6 +376,8 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
 void BeginCapture(Mode mode) {
     windowImage = {};
     const bool hadVisibleWindow = selector || (preview && IsWindowVisible(preview));
+    // A preview hidden with X must stay hidden when this capture is cancelled.
+    if (!selector) previewWasVisible = preview && IsWindowVisible(preview);
     CloseSelector();
     if (preview) ShowWindow(preview, SW_HIDE);
 
@@ -320,6 +392,10 @@ void BeginCapture(Mode mode) {
 
     selectionMode = mode;
     selectionDesktop = desktop;
+    if (mode == Mode::Window) {
+        if (hadVisibleWindow) DwmFlush();
+        backdrop = CaptureDesktop(desktop);
+    }
     selector = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED,
                                selectorClass, nullptr, WS_POPUP,
                                desktop.left, desktop.top, desktop.right - desktop.left,
@@ -340,26 +416,54 @@ void BeginCapture(Mode mode) {
 
 INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
     if (message == WM_INITDIALOG) {
-        std::wstring help = L"캡처 단축키\r\n";
+        std::wstring textKey = L"Alt";
+        for (const auto& [key, name] : textKeys) if (key == TextKey()) textKey = name;
+        std::wstring help = L"■ 캡처\r\n";
         for (int mode = 1; mode <= static_cast<int>(Mode::Window); ++mode) {
-            help += CaptureMenuLabel(mode) + L"\r\n";
+            auto label = CaptureMenuLabel(mode);
+            if (const auto tab = label.find(L'\t'); tab != std::wstring::npos) label.replace(tab, 1, L": ");
+            help += L"  • " + label + L"\r\n";
         }
-        help += L"\r\n영역 캡처는 드래그하고, 창 캡처는 강조된 창을 클릭합니다. Esc로 선택을 취소합니다.\r\n"
-                L"\r\n미리보기 편집\r\n"
-                L"왼쪽 클릭은 번호 스탬프, 왼쪽 드래그는 사각형입니다. 오른쪽 클릭이나 드래그는 텍스트입니다.\r\n"
-                L"주석에 마우스를 올리면 오른쪽 위는 삭제, 오른쪽 아래는 크기 변경, 왼쪽 아래는 이동입니다. "
-                L"텍스트의 왼쪽 위 버튼으로 내용을 수정합니다.\r\n"
-                L"휠은 가리키는 주석의 테두리 두께, 글자 크기 또는 스탬프 크기를 바꿉니다.\r\n"
-                L"텍스트는 Enter로 적용, Shift+Enter로 줄바꿈, Esc로 취소합니다.\r\n"
-                L"텍스트 상자는 입력에 맞게 늘어나고 적용하면 글자에 맞게 줄어듭니다.\r\n"
-                L"Ctrl+Z로 주석 변경을 되돌립니다. 텍스트 입력 중에는 Ctrl+Z/A/C/X/V가 텍스트에 적용됩니다.\r\n"
-                L"Ctrl+C는 주석이 포함된 이미지를 복사하고 창을 닫은 뒤 Windows 알림을 띄웁니다.\r\n"
-                L"Ctrl+S는 편집 내용을 포함한 원본 크기의 PNG를 저장합니다.\r\n"
-                L"미리보기 위치와 크기, 도구 크기는 다음 실행에도 기억합니다.\r\n"
-                L"\r\n트레이의 단축키 설정에서 캡처 단축키를 변경하고, 종료 메뉴에서 앱을 닫습니다.";
+        help += L"  • 영역: 드래그해서 범위를 고릅니다.\r\n"
+                L"  • 창: 강조된 창을 클릭합니다.\r\n"
+                L"  • Esc: 선택을 취소합니다.\r\n"
+                L"\r\n■ 주석 그리기\r\n"
+                L"  • 왼쪽 드래그: 사각형\r\n"
+                L"  • 오른쪽 클릭 또는 드래그: 텍스트\r\n"
+                L"  • " + textKey + L" + 왼쪽 클릭: 번호 스탬프 (캡처마다 1부터, 다른 주석 위에도 찍힘)\r\n"
+                L"  • 주석 색은 사각형·스탬프·글자에 함께 적용됩니다.\r\n"
+                L"\r\n■ 텍스트 입력\r\n"
+                L"  • Enter: 적용    Shift+Enter: 줄바꿈    Esc: 취소\r\n"
+                L"  • 상자는 입력에 맞게 커지고, 적용하면 글자에 맞게 줄어듭니다.\r\n"
+                L"  • 입력 중 Ctrl+Z/A/C/X/V는 글자에 적용됩니다.\r\n"
+                L"\r\n■ 주석 선택과 수정\r\n"
+                L"  • 클릭: 선택 (사각형은 안쪽 어디든)\r\n"
+                L"  • 테두리 끌기: 이동    Delete: 삭제    Enter: 선택한 텍스트 수정\r\n"
+                L"  • 흰 핸들 8개 끌기: 크기 변경    텍스트 더블클릭: 수정\r\n"
+                L"  • 휠: 테두리 두께·글자 크기·스탬프 크기 (그리는 중에도 가능)\r\n"
+                L"  • Esc: 선택 해제, 선택이 없으면 창 닫기\r\n"
+                L"  • Ctrl+Z: 되돌리기 (연속한 휠 조절은 한 번에)\r\n"
+                L"\r\n■ 화면 보기\r\n"
+                L"  • Ctrl+휠: 마우스 위치 기준 확대(최대 8배)·축소(최대 1/8)\r\n"
+                L"  • 창에 맞는 크기를 지나면 그 크기에서 한 번 멈춥니다.\r\n"
+                L"  • 확대 중 휠 버튼을 누른 채 끌기: 화면 이동\r\n"
+                L"\r\n■ 복사와 저장\r\n"
+                L"  • Ctrl+C: 주석을 포함한 원본 크기 이미지 복사 (창은 열린 채로)\r\n"
+                L"  • 주석이 바뀔 때마다 자동으로 복사됩니다. 자동 복사는 Win+V 기록에 남지 않습니다.\r\n"
+                L"  • Ctrl+S: 입력 중인 글자까지 포함해 원본 크기 PNG로 저장\r\n"
+                L"\r\n■ 개인정보 자동 가림\r\n"
+                L"  • 캡처 후 OCR로 주민·외국인등록번호, 전화번호, 이메일, 카드·여권·운전면허번호를 찾아 검게 가립니다.\r\n"
+                L"  • 가림이 끝나기 전 Ctrl+C·Ctrl+S는 가린 뒤에 실행됩니다.\r\n"
+                L"  • 잘못 가린 곳은 Ctrl+Z나 삭제로 되돌립니다.\r\n"
+                L"  • 작은 글자(약 9px 미만)는 놓칠 수 있고, Windows OCR 언어가 없으면 제목줄에 실패를 알립니다.\r\n"
+                L"  • 트레이에서 켜고 끄며(기본 켜짐), 다음 캡처부터 적용됩니다.\r\n"
+                L"\r\n■ 설정 바꾸기\r\n"
+                L"  • 트레이: 주석 색상, 스탬프 키, 개인정보 자동 가림, 단축키 설정, 도움말, 종료\r\n"
+                L"  • 창 위치·크기, 도구 크기, 색, 스탬프 키는 다음 실행에도 유지됩니다.\r\n"
+                L"  • Windows 로그인 때 자동으로 시작하며, Windows 시작 앱 설정에서 끌 수 있습니다.";
         SetDlgItemTextW(dialog, IDC_HELP_TEXT, help.c_str());
-        SendDlgItemMessageW(dialog, IDC_HELP_TEXT, EM_SETSEL, 0, 0);
-        return TRUE;
+        SetFocus(GetDlgItem(dialog, IDOK));  // default focus on the edit selects all its text
+        return FALSE;
     }
     if (message == WM_COMMAND && (LOWORD(wParam) == IDOK || LOWORD(wParam) == IDCANCEL)) {
         EndDialog(dialog, LOWORD(wParam));
@@ -371,10 +475,19 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
 void TrayMenu(WPARAM point) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    for (int mode = static_cast<int>(Mode::Screen); mode <= static_cast<int>(Mode::Window); ++mode) {
-        AppendMenuW(menu, MF_STRING, mode, CaptureMenuLabel(mode).c_str());
+    if (preview) {
+        AppendMenuW(menu, MF_STRING, previewCommand, L"미리보기 열기");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, colorCommand, L"주석 색상…");
+    if (HMENU keyMenu = CreatePopupMenu()) {
+        for (UINT i = 0; i < textKeys.size(); ++i) {
+            AppendMenuW(keyMenu, MF_STRING | (TextKey() == textKeys[i].first ? MF_CHECKED : MF_UNCHECKED),
+                        textCommand + i, textKeys[i].second);
+        }
+        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(keyMenu), L"스탬프 키");
+    }
+    AppendMenuW(menu, MF_STRING | (AutoMaskEnabled() ? MF_CHECKED : MF_UNCHECKED), maskCommand, L"개인정보 자동 가림");
     AppendMenuW(menu, MF_STRING, settingsCommand, L"단축키 설정…");
     AppendMenuW(menu, MF_STRING, helpCommand, L"도움말");
     AppendMenuW(menu, MF_STRING, quitCommand, L"종료");
@@ -385,13 +498,21 @@ void TrayMenu(WPARAM point) {
     PostMessageW(host, WM_NULL, 0, 0);
     if (command == quitCommand) {
         DestroyWindow(host);
+    } else if (command == previewCommand) {
+        if (preview) {
+            ShowWindow(preview, IsIconic(preview) ? SW_RESTORE : SW_SHOW);
+            SetForegroundWindow(preview);
+        }
     } else if (command == settingsCommand) {
         ShowHotkeySettings(host, instance);
     } else if (command == helpCommand) {
-        DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_HELP), host, HelpProc, 0);
-    } else if (command) {
-        if (command == static_cast<UINT>(Mode::Screen)) DwmFlush();
-        BeginCapture(static_cast<Mode>(command));
+        ShowHelp(host);
+    } else if (command == maskCommand) {
+        SetAutoMask(!AutoMaskEnabled());
+    } else if (command >= textCommand && command < textCommand + textKeys.size()) {
+        SetTextKey(textKeys[command - textCommand].first);
+    } else if (command == colorCommand) {
+        ChooseAnnotationColor(host);
     }
 }
 
@@ -402,6 +523,8 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
     }
     switch (message) {
     case WM_HOTKEY:
+        // A selection already on screen owns the input until it finishes or is cancelled.
+        if (selector) return 0;
         if (const int mode = CaptureModeForHotkey(wParam)) {
             constexpr WORD modifiers = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
             if (HIWORD(lParam) == 'S' && (LOWORD(lParam) & modifiers) == MOD_CONTROL && preview &&
@@ -448,8 +571,8 @@ bool RegisterAppClass(const wchar_t* name, WNDPROC proc, const wchar_t* cursor) 
 }
 }
 
-void NotifyPreviewCopied() {
-    Notify(L"편집된 미리보기 복사됨", NIIF_INFO | NIIF_NOSOUND);
+void ShowHelp(HWND owner) {
+    DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_HELP), owner, HelpProc, 0);
 }
 
 int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
