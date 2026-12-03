@@ -3,6 +3,7 @@
 
 #include <array>
 #include <commctrl.h>
+#include <string>
 
 namespace {
 constexpr wchar_t settingsKey[] = L"Software\\Devez Capture";
@@ -15,6 +16,25 @@ Chords chords{MAKEWORD(VK_F1, HOTKEYF_CONTROL | HOTKEYF_SHIFT),
               MAKEWORD(VK_F3, HOTKEYF_CONTROL | HOTKEYF_SHIFT)};
 std::array<bool, titles.size()> registered{};
 HWND settings;
+constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t runValue[] = L"Devez Capture";
+
+bool AutoStartEnabled() {
+    return RegGetValueW(HKEY_CURRENT_USER, runKey, runValue, RRF_RT_REG_SZ, nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+}
+
+bool SetAutoStart(bool enable) {
+    if (!enable) {
+        const auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, runKey, runValue);
+        return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
+    }
+    wchar_t path[MAX_PATH];
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (!length || length == MAX_PATH) return false;
+    const std::wstring command = L"\"" + std::wstring(path, length) + L"\"";
+    return RegSetKeyValueW(HKEY_CURRENT_USER, runKey, runValue, REG_SZ, command.c_str(),
+                           static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
 
 constexpr bool ValidChord(WORD chord) {
     const BYTE key = LOBYTE(chord);
@@ -25,13 +45,20 @@ constexpr bool ValidChord(WORD chord) {
            (key != 'A' && key != 'C' && key != 'V' && key != 'X' && key != 'Y' && key != 'Z');
 }
 
+// 0 means the field was left empty: that capture has no hotkey, and empty fields never clash.
 constexpr bool ValidChords(const Chords& values) {
-    return ValidChord(values[0]) && ValidChord(values[1]) && ValidChord(values[2]) &&
-           values[0] != values[1] && values[0] != values[2] && values[1] != values[2];
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (!values[i]) continue;
+        if (!ValidChord(values[i])) return false;
+        for (size_t j = i + 1; j < values.size(); ++j) if (values[i] == values[j]) return false;
+    }
+    return true;
 }
 
 static_assert(ValidChord(MAKEWORD('C', HOTKEYF_CONTROL | HOTKEYF_SHIFT)) &&
               !ValidChord(MAKEWORD('C', HOTKEYF_CONTROL)) && !ValidChord(MAKEWORD(VK_F12, HOTKEYF_ALT)));
+static_assert(ValidChords({0, 0, MAKEWORD(VK_F1, HOTKEYF_ALT)}) &&
+              !ValidChords({0, MAKEWORD(VK_F1, HOTKEYF_ALT), MAKEWORD(VK_F1, HOTKEYF_ALT)}));
 
 bool RegisterChord(HWND host, WORD chord) {
     const auto modifiers = HIBYTE(chord);
@@ -47,6 +74,7 @@ const wchar_t* ApplyChords(HWND host, const Chords& next) {
     std::array<bool, titles.size()> added{};
     const wchar_t* error = nullptr;
     for (size_t i = 0; i < next.size(); ++i) {
+        if (!next[i]) continue;
         bool alreadyRegistered = false;
         for (size_t j = 0; j < chords.size(); ++j) alreadyRegistered |= registered[j] && chords[j] == next[i];
         if (!alreadyRegistered && !(added[i] = RegisterChord(host, next[i]))) {
@@ -69,7 +97,7 @@ const wchar_t* ApplyChords(HWND host, const Chords& next) {
         }
     }
     chords = next;
-    registered.fill(true);
+    for (size_t i = 0; i < chords.size(); ++i) registered[i] = chords[i] != 0;
     return nullptr;
 }
 
@@ -94,16 +122,19 @@ INT_PTR CALLBACK HotkeyDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM) 
             SendDlgItemMessageW(dialog, IDC_HOTKEY_FIRST + i, HKM_SETHOTKEY, chords[i], 0);
             SetWindowSubclass(GetDlgItem(dialog, IDC_HOTKEY_FIRST + i), HotkeyFieldProc, 1, 0);
         }
+        CheckDlgButton(dialog, IDC_AUTOSTART, AutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
         return TRUE;
     case WM_COMMAND:
         if (LOWORD(wParam) == IDOK) {
             Chords next{};
             for (int i = 0; i < static_cast<int>(next.size()); ++i) {
                 const auto chord = SendDlgItemMessageW(dialog, IDC_HOTKEY_FIRST + i, HKM_GETHOTKEY, 0, 0);
-                next[i] = MAKEWORD(LOBYTE(chord), HIBYTE(chord) & modifierMask);
+                next[i] = LOBYTE(chord) ? MAKEWORD(LOBYTE(chord), HIBYTE(chord) & modifierMask) : 0;
             }
             if (const auto error = ApplyChords(GetWindow(dialog, GW_OWNER), next)) {
                 SetDlgItemTextW(dialog, IDC_HOTKEY_ERROR, error);
+            } else if (!SetAutoStart(IsDlgButtonChecked(dialog, IDC_AUTOSTART) == BST_CHECKED)) {
+                SetDlgItemTextW(dialog, IDC_HOTKEY_ERROR, L"자동 실행 설정을 저장하지 못했습니다.");
             } else {
                 EndDialog(dialog, IDOK);
             }
@@ -129,6 +160,7 @@ bool RegisterCaptureHotkeys(HWND host) {
         bytes == sizeof(saved) && ValidChords(saved)) chords = saved;
     bool allRegistered = true;
     for (size_t i = 0; i < chords.size(); ++i) {
+        if (!chords[i]) continue;
         registered[i] = RegisterChord(host, chords[i]);
         allRegistered &= registered[i];
     }

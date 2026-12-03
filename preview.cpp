@@ -143,6 +143,10 @@ constexpr size_t maxTabs = 10;
 std::vector<Tab> tabs;
 int activeTab = -1;
 int hotTab = -1;  // tab under the pointer
+int pressedTab = -1;  // tab held by the left button; dropping it on another tab or the image combines them
+POINT tabPress;
+POINT tabCursor;
+bool tabDragging;
 
 void SwapActive() {
     auto& tab = tabs[activeTab];
@@ -1310,6 +1314,39 @@ void DrawDraft(HDC dc, HWND window) {
     if (draft.tool == Tool::Text) DrawTextFrame(dc, draft.bounds);
 }
 
+// The dragged tab follows the pointer, keeping the spot where it was grabbed.
+RECT TabGhost(HWND window) {
+    auto bounds = TabRect(window, pressedTab);
+    OffsetRect(&bounds, tabCursor.x - tabPress.x, tabCursor.y - tabPress.y);
+    return bounds;
+}
+
+void DrawTabGhost(HDC dc, HWND window) {
+    if (!tabDragging) return;
+    const auto bounds = TabGhost(window);
+    const LONG width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    PaintBitmap ghost;
+    if (!ghost.Create(dc, width, height)) return;
+    RECT local{0, 0, width, height};
+    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    SetDCBrushColor(ghost.dc, RGB(255, 255, 255));
+    FillRect(ghost.dc, &local, brush);
+    SetDCBrushColor(ghost.dc, RGB(160, 160, 160));
+    FrameRect(ghost.dc, &local, brush);
+    HFONT font = AppFont(UiScale(window, 12), CLEARTYPE_QUALITY);
+    const auto original = font ? SelectObject(ghost.dc, font) : nullptr;
+    SetBkMode(ghost.dc, TRANSPARENT);
+    SetTextColor(ghost.dc, RGB(27, 27, 27));
+    const wchar_t* time = (pressedTab == activeTab ? capturedAt : tabs[pressedTab].capturedAt) + 11;
+    DrawTextW(ghost.dc, time, -1, &local, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    if (font) {
+        SelectObject(ghost.dc, original);
+        DeleteObject(font);
+    }
+    const BLENDFUNCTION blend{AC_SRC_OVER, 0, 200, 0};
+    GdiAlphaBlend(dc, bounds.left, bounds.top, width, height, ghost.dc, 0, 0, width, height, blend);
+}
+
 void PaintBuffered(HDC dc, HWND window, RECT dirty) {
     if (IsRectEmpty(&dirty)) return;
     const auto width = dirty.right - dirty.left;
@@ -1319,10 +1356,12 @@ void PaintBuffered(HDC dc, HWND window, RECT dirty) {
         SetViewportOrgEx(buffer.dc, -dirty.left, -dirty.top, nullptr);
         PaintPreview(buffer.dc, window, dirty);
         DrawDraft(buffer.dc, window);
+        DrawTabGhost(buffer.dc, window);
         BitBlt(dc, dirty.left, dirty.top, width, height, buffer.dc, dirty.left, dirty.top, SRCCOPY);
     } else {
         PaintPreview(dc, window, dirty);
         DrawDraft(dc, window);
+        DrawTabGhost(dc, window);
     }
 }
 
@@ -1381,6 +1420,53 @@ void CloseTab(HWND window) {
     const int next = std::min(activeTab, static_cast<int>(tabs.size()) - 1);
     activeTab = hotTab = -1;  // the closed tab's slot is gone, so nothing to stash
     SwitchTab(window, next);
+}
+
+// Opens a new tab with `left`'s image and `right`'s side by side, notes included; both source tabs stay.
+void CombineTabs(HWND window, int left, int right) {
+    StashActive(window);
+    const auto& a = tabs[left];
+    const auto& b = tabs[right];
+    // A pending masking would leave the combined copy unmasked.
+    if (a.masking || b.masking) {
+        SwapActive();
+        SetTitle(window, L"개인정보를 가리는 중이라 합칠 수 없습니다");
+        return;
+    }
+    const auto sa = ImageSize(*a.image), sb = ImageSize(*b.image);
+    constexpr LONG line = 2;  // gray divider between the two images
+    const LONG offset = sa.cx + line;
+    const SIZE size{offset + sb.cx, std::max(sa.cy, sb.cy)};
+    auto image = std::make_unique<Image>(size);
+    if (!image->pixels) {
+        SwapActive();
+        return;
+    }
+    auto* out = static_cast<DWORD*>(image->pixels);
+    std::fill_n(out, static_cast<size_t>(size.cx) * size.cy, 0xFFFFFFFF);  // white under the shorter image
+    for (LONG y = 0; y < sa.cy; ++y) {
+        std::copy_n(static_cast<const DWORD*>(a.image->pixels) + y * sa.cx, sa.cx, out + y * size.cx);
+    }
+    for (LONG y = 0; y < size.cy; ++y) std::fill_n(out + y * size.cx + sa.cx, line, 0xFF808080);
+    for (LONG y = 0; y < sb.cy; ++y) {
+        std::copy_n(static_cast<const DWORD*>(b.image->pixels) + y * sb.cx, sb.cx, out + y * size.cx + offset);
+    }
+    Tab merged;
+    merged.image = std::move(image);
+    merged.annotations = a.annotations;
+    for (auto note : b.annotations) {
+        OffsetRect(&note.bounds, offset, 0);
+        merged.annotations.push_back(std::move(note));
+    }
+    merged.nextStamp = std::max(a.nextStamp, b.nextStamp);
+    SYSTEMTIME now{};
+    GetLocalTime(&now);
+    swprintf_s(merged.capturedAt, L"%04d-%02d-%02d %02d:%02d:%02d", now.wYear, now.wMonth, now.wDay,
+               now.wHour, now.wMinute, now.wSecond);
+    tabs.push_back(std::move(merged));
+    if (tabs.size() > maxTabs) tabs.erase(tabs.begin());
+    activeTab = hotTab = -1;  // already stashed
+    SwitchTab(window, static_cast<int>(tabs.size()) - 1);
 }
 
 void ShowTabMenu(HWND window, POINT point, int tab) {
@@ -1531,7 +1617,13 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         if (draft.tool != Tool::None || adjustment.index >= 0 || panning) return 0;
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         if (const auto strip = TabStrip(window); PtInRect(&strip, point)) {
-            if (const int tab = TabAt(window, point); tab >= 0) SwitchTab(window, tab);
+            // The tab shows on release, so it can be dragged onto the image still on screen.
+            if (const int tab = TabAt(window, point); tab >= 0) {
+                pressedTab = tab;
+                tabPress = tabCursor = point;
+                tabDragging = false;
+                SetCapture(window);
+            }
             return 0;
         }
         FinishEditor(true);
@@ -1580,7 +1672,18 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case WM_MOUSEMOVE:
         SetHotTab(window, panning || adjustment.index >= 0 || draft.tool != Tool::None
                               ? -1 : TabAt(window, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}));
-        if (panning) {
+        if (pressedTab >= 0) {
+            if (std::abs(GET_X_LPARAM(lParam) - tabPress.x) > GetSystemMetrics(SM_CXDRAG) ||
+                std::abs(GET_Y_LPARAM(lParam) - tabPress.y) > GetSystemMetrics(SM_CYDRAG)) tabDragging = true;
+            if (tabDragging) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                RECT dirty = TabGhost(window);
+                tabCursor = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                const auto moved = TabGhost(window);
+                UnionRect(&dirty, &dirty, &moved);
+                InvalidateRect(window, &dirty, FALSE);
+            }
+        } else if (panning) {
             const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             OffsetRect(&zoomView, point.x - panFrom.x, point.y - panFrom.y);
             panFrom = point;
@@ -1625,6 +1728,20 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case WM_RBUTTONUP:
     case WM_LBUTTONUP: {
         const bool right = message == WM_RBUTTONUP;
+        if (!right && pressedTab >= 0) {
+            const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            const int source = std::exchange(pressedTab, -1);
+            const bool dropped = std::exchange(tabDragging, false);
+            ReleaseCapture();
+            if (dropped) InvalidateRect(window, nullptr, FALSE);  // erase the ghost
+            // Dropped on a tab joins that one on the left; dropped on the image joins the shown one.
+            const auto viewport = Viewport(window);
+            const int target = TabAt(window, point) >= 0 ? TabAt(window, point)
+                               : PtInRect(&viewport, point) ? activeTab : -1;
+            if (!dropped) SwitchTab(window, source);
+            else if (target >= 0 && target != source) CombineTabs(window, target, source);
+            return 0;
+        }
         if (!right && adjustment.index >= 0) {
             UpdateAdjustment({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
             FinishAdjustment(true);
@@ -1694,6 +1811,9 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         return 0;
     case WM_CAPTURECHANGED:
         panning = false;
+        if (tabDragging) InvalidateRect(window, nullptr, FALSE);
+        pressedTab = -1;
+        tabDragging = false;
         if (adjustment.index >= 0) FinishAdjustment(false);
         if (draft.tool != Tool::None) {
             draft = {};
