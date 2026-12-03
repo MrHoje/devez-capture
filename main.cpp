@@ -248,6 +248,8 @@ RECT PartAt(HWND window, POINT point) {
     return bounds;
 }
 
+constexpr int windowMargin = 5;  // 창 둘레 여백(px)도 함께 캡처
+
 WindowTarget TargetAt(POINT point) {
     WindowTarget target{point};
     EnumWindows(FindTarget, reinterpret_cast<LPARAM>(&target));
@@ -258,6 +260,7 @@ WindowTarget TargetAt(POINT point) {
         target.bounds = part;
         target.part = true;
     }
+    InflateRect(&target.bounds, windowMargin, windowMargin);
     return target;
 }
 
