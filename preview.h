@@ -28,3 +28,6 @@ inline constexpr std::array<std::pair<UINT, const wchar_t*>, 3> textKeys{
 // Virtual key (VK_MENU, VK_CONTROL or VK_SHIFT) held with a left click or drag to add text.
 UINT TextKey();
 void SetTextKey(UINT key);
+// Virtual key held while drawing a box to leave it without a number.
+UINT PlainBoxKey();
+void SetPlainBoxKey(UINT key);

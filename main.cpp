@@ -29,7 +29,6 @@ constexpr UINT helpCommand = 6;
 constexpr UINT colorCommand = 7;
 constexpr UINT previewCommand = 8;
 constexpr UINT maskCommand = 10;
-constexpr UINT textCommand = 11;  // 11, 12, 13: textKeys order
 constexpr UINT updateCommand = 14;
 constexpr UINT autoSaveCommand = 15;
 constexpr UINT autoStartCommand = 16;
@@ -260,7 +259,6 @@ WindowTarget TargetAt(POINT point) {
         target.bounds = part;
         target.part = true;
     }
-    InflateRect(&target.bounds, windowMargin, windowMargin);
     return target;
 }
 
@@ -374,7 +372,9 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         ClientToScreen(window, &screen);
         // 선택 창이 포그라운드일 때 미리보기를 띄워야 활성화가 다른 앱으로 넘어가 미리보기가 뒤에 깔리지 않는다.
         if (selectionMode == Mode::Window) {
-            auto image = CropBackdrop(TargetAt(screen).bounds);
+            auto bounds = TargetAt(screen).bounds;
+            if (!IsRectEmpty(&bounds)) InflateRect(&bounds, windowMargin, windowMargin);
+            auto image = CropBackdrop(bounds);
             ReleaseCapture();
             ShowResult(std::move(image), screen);
             CloseSelector();
@@ -482,8 +482,11 @@ void BeginCapture(Mode mode) {
 
 INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
     if (message == WM_INITDIALOG) {
-        std::wstring textKey = L"Alt";
-        for (const auto& [key, name] : textKeys) if (key == TextKey()) textKey = name;
+        std::wstring textKey = L"Alt", plainKey = L"Ctrl";
+        for (const auto& [key, name] : textKeys) {
+            if (key == TextKey()) textKey = name;
+            if (key == PlainBoxKey()) plainKey = name;
+        }
         std::wstring help = L"★★ 클립보드는 항상 최신 결과로 바로 바뀝니다 ★★\r\n"
                             L"  • 캡처하는 즉시 이미지가 클립보드에 들어갑니다. 바로 붙여넣으세요.\r\n"
                             L"  • 개인정보 자동 가림이 끝나면 가린 이미지로 다시 교체됩니다.\r\n"
@@ -501,6 +504,7 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
                 L"\r\n■ 주석\r\n"
                 L"  • 왼쪽 드래그: 사각형    오른쪽 클릭·드래그: 텍스트\r\n"
                 L"  • " + textKey + L" + 왼쪽 클릭: 번호 스탬프\r\n"
+                L"  • " + plainKey + L" + 왼쪽 드래그: 번호 없는 사각형\r\n"
                 L"  • 클릭: 선택    끌기: 이동    핸들 끌기: 크기    Delete: 삭제\r\n"
                 L"  • 더블클릭: 텍스트 수정, 사각형 안 채우기 켜기/끄기\r\n"
                 L"  • 휠: 두께·글자·스탬프 크기    Ctrl+Z: 되돌리기\r\n"
@@ -549,13 +553,6 @@ void TrayMenu(POINT point) {
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
     AppendMenuW(menu, MF_STRING, colorCommand, L"주석 색상…");
-    if (HMENU keyMenu = CreatePopupMenu()) {
-        for (UINT i = 0; i < textKeys.size(); ++i) {
-            AppendMenuW(keyMenu, MF_STRING | (TextKey() == textKeys[i].first ? MF_CHECKED : MF_UNCHECKED),
-                        textCommand + i, textKeys[i].second);
-        }
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(keyMenu), L"스탬프 키");
-    }
     AppendMenuW(menu, MF_STRING | (AutoMaskEnabled() ? MF_CHECKED : MF_UNCHECKED), maskCommand, L"개인정보 자동 가림");
     AppendMenuW(menu, MF_STRING | (AutoSaveEnabled() ? MF_CHECKED : MF_UNCHECKED), autoSaveCommand, L"이미지 바로 저장…");
     AppendMenuW(menu, MF_STRING, settingsCommand, L"단축키 설정…");
@@ -587,8 +584,6 @@ void TrayMenu(POINT point) {
         SetAutoSave(host, !AutoSaveEnabled());
     } else if (command == autoStartCommand) {
         if (!SetAutoStart(!AutoStartEnabled())) Notify(L"자동 실행 설정을 저장하지 못했습니다.");
-    } else if (command >= textCommand && command < textCommand + textKeys.size()) {
-        SetTextKey(textKeys[command - textCommand].first);
     } else if (command == colorCommand) {
         ChooseAnnotationColor(host);
     } else if (command == updateCommand) {

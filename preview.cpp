@@ -45,6 +45,7 @@ constexpr wchar_t fontKey[] = L"TextSize";
 constexpr wchar_t stampKey[] = L"StampSize";
 // Stamp modifier key (the variable names still say text from when this key drew text).
 constexpr wchar_t textModifierKey[] = L"StampKey";
+constexpr wchar_t plainBoxKey[] = L"PlainBoxKey";
 constexpr COLORREF emptyArea = RGB(224, 224, 224);
 constexpr COLORREF selectionFrame = RGB(0, 120, 215);
 constexpr COLORREF windowBorder = RGB(112, 112, 112);
@@ -166,6 +167,7 @@ void SwapActive() {
     std::swap(autoSavePath, tab.autoSavePath);
 }
 UINT textModifier = VK_MENU;
+UINT plainBoxModifier = VK_CONTROL;
 int wheel = 0;
 int wheelNote = -1;
 size_t wheelHistory;
@@ -1888,7 +1890,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                     selected = -1;
                 }
             } else if (adding) {
-                annotations[selected].text = std::to_wstring(NextStamp(Tool::Box));
+                if (GetKeyState(static_cast<int>(plainBoxModifier)) >= 0) annotations[selected].text = std::to_wstring(NextStamp(Tool::Box));
                 history.push_back({Change::Add, selected, {}});
                 ScheduleAutoCopy();
             }
@@ -2017,7 +2019,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             const LONG dy = std::clamp(20L, -from.top, source.cy - from.bottom);
             OffsetRect(&from, dx, dy);
             auto note = *copiedNote;
-            if (note.tool == Tool::Box || note.tool == Tool::Stamp) note.text = std::to_wstring(NextStamp(note.tool));
+            if (!note.text.empty()) note.text = std::to_wstring(NextStamp(note.tool));
             annotations.push_back(std::move(note));
             history.push_back({Change::Add, static_cast<int>(annotations.size()) - 1, {}});
             Select(static_cast<int>(annotations.size()) - 1);
@@ -2177,6 +2179,14 @@ void SetTextKey(UINT key) {
     }
 }
 
+UINT PlainBoxKey() { return plainBoxModifier; }
+
+void SetPlainBoxKey(UINT key) {
+    plainBoxModifier = key;
+    const DWORD value = key;
+    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, plainBoxKey, REG_DWORD, &value, sizeof(value));
+}
+
 bool RegisterPreview(HINSTANCE instance) {
     DWORD bytes = sizeof(savedBounds);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, L"PreviewBounds", RRF_RT_REG_BINARY,
@@ -2198,6 +2208,11 @@ bool RegisterPreview(HINSTANCE instance) {
     bytes = sizeof(value);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, textModifierKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
         (value == VK_MENU || value == VK_CONTROL || value == VK_SHIFT)) textModifier = value;
+    bytes = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, plainBoxKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
+        (value == VK_MENU || value == VK_CONTROL || value == VK_SHIFT)) plainBoxModifier = value;
+    // An older stamp key may already be Ctrl; the two keys must differ or the stamp would swallow every box.
+    if (plainBoxModifier == textModifier) plainBoxModifier = textModifier == VK_CONTROL ? VK_MENU : VK_CONTROL;
     bytes = sizeof(value);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, colorKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
         value <= 0xffffff) noteColor = value;

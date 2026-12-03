@@ -1,4 +1,4 @@
 #pragma once
 
 // Single source of the app version; 배포.md bumps it with every release.
-#define APP_VERSION L"1.2.3"
+#define APP_VERSION L"1.3.0"

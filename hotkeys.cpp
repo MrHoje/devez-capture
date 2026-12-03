@@ -1,4 +1,5 @@
 #include "hotkeys.h"
+#include "preview.h"
 #include "resource.h"
 
 #include <array>
@@ -102,6 +103,12 @@ INT_PTR CALLBACK HotkeyDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM) 
             SendDlgItemMessageW(dialog, IDC_HOTKEY_FIRST + i, HKM_SETHOTKEY, chords[i], 0);
             SetWindowSubclass(GetDlgItem(dialog, IDC_HOTKEY_FIRST + i), HotkeyFieldProc, 1, 0);
         }
+        for (const auto& [field, current] : {std::pair{IDC_STAMP_KEY, TextKey()}, std::pair{IDC_PLAIN_BOX_KEY, PlainBoxKey()}}) {
+            for (size_t i = 0; i < textKeys.size(); ++i) {
+                SendDlgItemMessageW(dialog, field, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(textKeys[i].second));
+                if (textKeys[i].first == current) SendDlgItemMessageW(dialog, field, CB_SETCURSEL, i, 0);
+            }
+        }
         return TRUE;
     case WM_COMMAND:
         if (LOWORD(wParam) == IDOK) {
@@ -110,9 +117,15 @@ INT_PTR CALLBACK HotkeyDialog(HWND dialog, UINT message, WPARAM wParam, LPARAM) 
                 const auto chord = SendDlgItemMessageW(dialog, IDC_HOTKEY_FIRST + i, HKM_GETHOTKEY, 0, 0);
                 next[i] = LOBYTE(chord) ? MAKEWORD(LOBYTE(chord), HIBYTE(chord) & modifierMask) : 0;
             }
-            if (const auto error = ApplyChords(GetWindow(dialog, GW_OWNER), next)) {
+            const auto stamp = SendDlgItemMessageW(dialog, IDC_STAMP_KEY, CB_GETCURSEL, 0, 0);
+            const auto plain = SendDlgItemMessageW(dialog, IDC_PLAIN_BOX_KEY, CB_GETCURSEL, 0, 0);
+            if (stamp == plain) {
+                SetDlgItemTextW(dialog, IDC_HOTKEY_ERROR, L"스탬프 키와 번호 빼기 키는 서로 달라야 합니다.");
+            } else if (const auto error = ApplyChords(GetWindow(dialog, GW_OWNER), next)) {
                 SetDlgItemTextW(dialog, IDC_HOTKEY_ERROR, error);
             } else {
+                SetTextKey(textKeys[stamp].first);
+                SetPlainBoxKey(textKeys[plain].first);
                 EndDialog(dialog, IDOK);
             }
             return TRUE;
