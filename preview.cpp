@@ -911,6 +911,19 @@ LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         case 19: return 0;
         case 22: SendMessageW(window, WM_PASTE, 0, 0); return 0;
         case 24: SendMessageW(window, WM_CUT, 0, 0); return 0;
+        case 127: {
+            // EDIT types Ctrl+Backspace as a box character, so delete the word before the caret here.
+            DWORD start = 0, end = 0;
+            SendMessageW(window, EM_GETSEL, reinterpret_cast<WPARAM>(&start), reinterpret_cast<LPARAM>(&end));
+            if (start == end) {
+                const auto text = EditorText(window);
+                while (start > 0 && iswspace(text[start - 1])) --start;
+                while (start > 0 && !iswspace(text[start - 1])) --start;
+                SendMessageW(window, EM_SETSEL, start, end);
+            }
+            SendMessageW(window, EM_REPLACESEL, TRUE, reinterpret_cast<LPARAM>(L""));
+            return 0;
+        }
         case 26:
             // EDIT keeps one undo step that a second Ctrl+Z would redo, so drop it and fall through to layer undo next time.
             if (SendMessageW(window, EM_CANUNDO, 0, 0)) {
@@ -1010,7 +1023,9 @@ void PositionEditor() {
         const auto original = SelectObject(dc, editorFont);
         TEXTMETRICW metrics{};
         if (GetTextMetricsW(dc, &metrics)) {
-            const LONG lines = std::max<LONG>(1, static_cast<LONG>(SendMessageW(editor, EM_GETLINECOUNT, 0, 0)));
+            // Count typed lines, not EDIT's: while still 1px wide on open it wraps every character onto its own line.
+            const auto text = EditorText(editor);
+            const LONG lines = 1 + static_cast<LONG>(std::count(text.begin(), text.end(), L'\n'));
             bounds.bottom = std::max(bounds.bottom, bounds.top + lines * metrics.tmHeight);
         }
         SelectObject(dc, original);
@@ -1064,6 +1079,7 @@ bool OpenEditor(bool adding = false) {
     const int caret = GetWindowTextLengthW(edit);
     SendMessageW(edit, EM_SETSEL, caret, caret);
     SetTitle(preview, L"텍스트 편집");
+    InvalidateRect(preview, nullptr, FALSE);  // swap the selection handles for the editing frame
     return true;
 }
 
@@ -1856,6 +1872,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             selected = !valid && tool == Tool::Text ? HitNote(anchor, Tool::Text) : -1;
             if (!valid && tool == Tool::Text && selected < 0) {
                 note.bounds = FitText(anchor, {}, note.size, source, {160, 0});
+                // The click lands on the box's vertical middle, not its top edge; the image top still bounds it.
+                OffsetRect(&note.bounds, 0, -std::min((note.bounds.bottom - note.bounds.top) / 2, note.bounds.top));
             }
             const bool adding = !IsRectEmpty(&note.bounds);
             if (adding) {
