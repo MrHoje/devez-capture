@@ -148,7 +148,7 @@ std::vector<std::pair<size_t, size_t>> SensitiveRanges(std::wstring_view line) {
         Kind kind;
     };
     static const std::array<Pattern, 7> patterns{{
-        {std::wregex(LR"((\d{2})(\d{2})(\d{2}) ?-? ?[1-8]\d{6})"), Kind::Resident},
+        {std::wregex(LR"((\d{2})(\d{2})(\d{2}) ?-? ?\d{7})"), Kind::Resident},
         {std::wregex(LR"(01[016789] ?-? ?\d{3,4} ?-? ?\d{4})"), Kind::Number},
         {std::wregex(LR"(0(?:2|[3-6][1-5]|70) ?- ?\d{3,4} ?- ?\d{4})"), Kind::Number},
         {std::wregex(LR"(\d{2} ?- ?\d{2} ?- ?\d{6} ?- ?\d{2})"), Kind::Number},

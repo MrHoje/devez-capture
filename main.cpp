@@ -31,6 +31,7 @@ constexpr UINT previewCommand = 8;
 constexpr UINT maskCommand = 10;
 constexpr UINT textCommand = 11;  // 11, 12, 13: textKeys order
 constexpr UINT updateCommand = 14;
+constexpr UINT autoSaveCommand = 15;
 constexpr UINT updateChecked = WM_APP + 6;
 constexpr UINT updateInstalled = WM_APP + 7;
 constexpr UINT_PTR updateTimer = 1;
@@ -361,17 +362,22 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         POINT local{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
         POINT screen = local;
         ClientToScreen(window, &screen);
+        // 선택 창이 포그라운드일 때 미리보기를 띄워야 활성화가 다른 앱으로 넘어가 미리보기가 뒤에 깔리지 않는다.
         if (selectionMode == Mode::Window) {
             auto image = CropBackdrop(TargetAt(screen).bounds);
-            CloseSelector();
+            ReleaseCapture();
             ShowResult(std::move(image), screen);
+            CloseSelector();
         } else if (dragging) {
             const auto bounds = geometry::DesktopSelection(selectionDesktop, dragStart, local);
             auto image = IsRectEmpty(&bounds) ? nullptr : CropBackdrop(bounds);
-            CloseSelector();
+            dragging = false;
+            ReleaseCapture();
             if (!IsRectEmpty(&bounds)) {
                 ShowResult(std::move(image), screen);
+                CloseSelector();
             } else {
+                CloseSelector();
                 RestorePreview();
             }
         }
@@ -524,6 +530,7 @@ void TrayMenu(POINT point) {
         AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(keyMenu), L"스탬프 키");
     }
     AppendMenuW(menu, MF_STRING | (AutoMaskEnabled() ? MF_CHECKED : MF_UNCHECKED), maskCommand, L"개인정보 자동 가림");
+    AppendMenuW(menu, MF_STRING | (AutoSaveEnabled() ? MF_CHECKED : MF_UNCHECKED), autoSaveCommand, L"이미지 바로 저장…");
     AppendMenuW(menu, MF_STRING, settingsCommand, L"단축키 설정…");
     AppendMenuW(menu, MF_STRING, helpCommand, L"도움말");
     const std::wstring update = pendingUpdate ? L"v" + pendingUpdate->version + L" 업데이트 설치"
@@ -548,6 +555,8 @@ void TrayMenu(POINT point) {
         ShowHelp(host);
     } else if (command == maskCommand) {
         SetAutoMask(!AutoMaskEnabled());
+    } else if (command == autoSaveCommand) {
+        SetAutoSave(host, !AutoSaveEnabled());
     } else if (command >= textCommand && command < textCommand + textKeys.size()) {
         SetTextKey(textKeys[command - textCommand].first);
     } else if (command == colorCommand) {
@@ -687,7 +696,7 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     if (wcsstr(GetCommandLineW(), L"--updated")) Notify(L"v" APP_VERSION L"로 업데이트했습니다.", NIIF_INFO);
     if (wcsstr(GetCommandLineW(), L"--update-failed")) Notify(L"업데이트를 설치하지 못했습니다. 다시 시도하세요.");
     CheckForUpdate(host, updateChecked);
-    SetTimer(host, updateTimer, 60 * 60 * 1000, nullptr);
+    SetTimer(host, updateTimer, 30 * 60 * 1000, nullptr);
 
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {

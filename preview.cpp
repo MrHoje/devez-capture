@@ -70,6 +70,11 @@ bool copyAfterMask;
 bool saveAfterMask;
 bool autoMask = true;
 constexpr wchar_t autoMaskKey[] = L"AutoMask";
+bool autoSave;
+std::wstring saveFolder;
+std::wstring autoSavePath;  // where the shown capture is saved once its masking ends; empty when nothing is due
+constexpr wchar_t autoSaveKey[] = L"AutoSave";
+constexpr wchar_t saveFolderKey[] = L"SaveFolder";
 
 constexpr int WheelSize(bool text, int current, int steps) {
     return std::clamp(current + (text ? 2 : 1) * steps, text ? 8 : 1, text ? 200 : 40);
@@ -132,6 +137,7 @@ struct Tab {
     RECT zoomView{};
     bool masking{};
     unsigned pendingMask{};
+    std::wstring autoSavePath;
 };
 constexpr size_t maxTabs = 10;
 std::vector<Tab> tabs;
@@ -148,6 +154,7 @@ void SwapActive() {
     std::swap(zoomView, tab.zoomView);
     std::swap(masking, tab.masking);
     std::swap(pendingMask, tab.pendingMask);
+    std::swap(autoSavePath, tab.autoSavePath);
 }
 UINT textModifier = VK_MENU;
 int wheel = 0;
@@ -614,6 +621,15 @@ void AddMasks(std::vector<Annotation>& notes, std::vector<UndoEntry>& undo, cons
     }
 }
 
+// Writes the shown capture with its notes to autoSavePath, once.
+bool SaveAutoCapture() {
+    if (autoSavePath.empty()) return true;
+    const auto image = ComposePreview();
+    const bool saved = image && WritePng(*image, autoSavePath.c_str());
+    autoSavePath.clear();
+    return saved;
+}
+
 void ApplyMasks(HWND window, std::unique_ptr<MaskResult> result) {
     if (result->generation != pendingMask || !masking) {
         // The capture was moved to a background tab while OCR ran; a dropped tab's result finds no match.
@@ -621,6 +637,18 @@ void ApplyMasks(HWND window, std::unique_ptr<MaskResult> result) {
             if (!tab.masking || tab.pendingMask != result->generation) continue;
             tab.masking = false;
             if (result->areas) AddMasks(tab.annotations, tab.history, *result->areas);
+            if (tab.autoSavePath.empty()) continue;
+            // Briefly show the tab's capture so ComposePreview draws it; selected belongs to the shown tab.
+            const int shown = activeTab;
+            const int keep = std::exchange(selected, -1);
+            SwapActive();
+            activeTab = static_cast<int>(&tab - tabs.data());
+            SwapActive();
+            SaveAutoCapture();
+            SwapActive();
+            activeTab = shown;
+            SwapActive();
+            selected = keep;
         }
         return;
     }
@@ -638,6 +666,7 @@ void ApplyMasks(HWND window, std::unique_ptr<MaskResult> result) {
     }
     if (copy) CopyPreview(window);
     else CopyImage(window, false);
+    if (!SaveAutoCapture()) SetTitle(window, L"바로 저장 실패");
     if (save) PostMessageW(window, previewSaveMessage, 0, 0);
 }
 
@@ -1898,6 +1927,21 @@ void SetAutoMask(bool on) {
     RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, autoMaskKey, REG_DWORD, &value, sizeof(value));
 }
 
+bool AutoSaveEnabled() { return autoSave; }
+
+void SetAutoSave(HWND owner, bool on) {
+    if (on) {
+        std::wstring folder = saveFolder;
+        if (!PickFolder(owner, folder)) return;
+        saveFolder = std::move(folder);
+        RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, saveFolderKey, REG_SZ, saveFolder.c_str(),
+                        static_cast<DWORD>((saveFolder.size() + 1) * sizeof(wchar_t)));
+    }
+    autoSave = on;
+    const DWORD value = on;
+    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, autoSaveKey, REG_DWORD, &value, sizeof(value));
+}
+
 UINT TextKey() { return textModifier; }
 
 void SetTextKey(UINT key) {
@@ -1934,6 +1978,15 @@ bool RegisterPreview(HINSTANCE instance) {
     bytes = sizeof(value);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, colorKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
         value <= 0xffffff) noteColor = value;
+    wchar_t folder[MAX_PATH]{};
+    bytes = sizeof(folder);
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, saveFolderKey, RRF_RT_REG_SZ, nullptr, folder, &bytes) == ERROR_SUCCESS) {
+        saveFolder = folder;
+    }
+    bytes = sizeof(value);
+    autoSave = !saveFolder.empty() &&
+               RegGetValueW(HKEY_CURRENT_USER, settingsKey, autoSaveKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
+               value != 0;
     WNDCLASSW type{};
     type.style = CS_DBLCLKS;
     type.hInstance = instance;
@@ -1969,6 +2022,13 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
     SetTitle(preview);
     StartMasking();
     CopyImage(preview, false);  // replaced by the masked image once masking finishes
+    if (autoSave) {
+        wchar_t name[48]{};
+        swprintf_s(name, L"\\DevezCapture-%04d%02d%02d-%02d%02d%02d-%03d.png", now.wYear, now.wMonth, now.wDay,
+                   now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
+        autoSavePath = saveFolder + name;
+        if (!masking) SetTitle(preview, SaveAutoCapture() ? L"바로 저장됨" : L"바로 저장 실패");
+    }
     ShowWindow(preview, IsIconic(preview) ? SW_RESTORE : SW_SHOW);
     KeepPreviewReachable(preview);
     // 포그라운드 잠금으로 SetForegroundWindow가 무시되면 창이 뒤에 남으므로 Z순서를 강제로 올리고 입력을 잠시 연결한다.

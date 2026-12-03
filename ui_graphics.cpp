@@ -120,6 +120,32 @@ HRESULT SavePngAs(HWND owner, const ::Image& image) {
     return result;
 }
 
+bool PickFolder(HWND owner, std::wstring& folder) {
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE))) return false;
+    const bool picked = [&] {
+        using Microsoft::WRL::ComPtr;
+        ComPtr<IFileOpenDialog> dialog;
+        FILEOPENDIALOGOPTIONS options{};
+        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(dialog.GetAddressOf()))) ||
+            FAILED(dialog->GetOptions(&options)) ||
+            FAILED(dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST))) return false;
+        dialog->SetTitle(L"캡처 이미지를 바로 저장할 폴더");
+        ComPtr<IShellItem> start;
+        if (!folder.empty() && SUCCEEDED(SHCreateItemFromParsingName(folder.c_str(), nullptr, IID_PPV_ARGS(start.GetAddressOf())))) {
+            dialog->SetFolder(start.Get());
+        }
+        ComPtr<IShellItem> item;
+        PWSTR path{};
+        if (FAILED(dialog->Show(owner)) || FAILED(dialog->GetResult(&item)) ||
+            FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) return false;
+        folder = path;
+        CoTaskMemFree(path);
+        return true;
+    }();
+    CoUninitialize();
+    return picked;
+}
+
 void DrawStamp(HDC dc, RECT bounds, std::wstring_view number, COLORREF color) {
     if (!StartGraphics()) return;
     POINT origin{};

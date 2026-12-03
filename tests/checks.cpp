@@ -141,7 +141,7 @@ void CheckMasking() {
     // Dummy values only: sequential digits, formats from the guidelines, and a standard test card.
     const auto hit = [](std::wstring_view text) { return !SensitiveRanges(text).empty(); };
     Check(hit(L"주민 900101-1234567") && hit(L"9001011234567"), "resident number with and without hyphen");
-    Check(!hit(L"991301-1234567") && !hit(L"900101-9234567"), "impossible month and gender digit rejected");
+    Check(!hit(L"991301-1234567") && hit(L"900101-0111111"), "impossible month rejected, any gender digit masked");
     Check(!hit(L"주문 12900101123456789"), "longer order number is not a resident number");
     Check(hit(L"연락처: O1O-1234-5678") && hit(L"010 1234 5678") && hit(L"010–1234–5678") &&
           hit(L"010•1234•5678") && hit(L"010.1234.5678") && hit(L"a.b@example.com"), "mobile number with OCR look-alikes");

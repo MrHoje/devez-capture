@@ -20,6 +20,9 @@ void StartUpdate(HWND owner);
 void SetUpdateAvailable(bool available);
 bool AutoMaskEnabled();
 void SetAutoMask(bool on);
+// Saves each capture as a PNG into a chosen folder. Turning it on asks for the folder; cancelling leaves it off.
+bool AutoSaveEnabled();
+void SetAutoSave(HWND owner, bool on);
 inline constexpr std::array<std::pair<UINT, const wchar_t*>, 3> textKeys{
     {{VK_MENU, L"Alt"}, {VK_CONTROL, L"Ctrl"}, {VK_SHIFT, L"Shift"}}};
 // Virtual key (VK_MENU, VK_CONTROL or VK_SHIFT) held with a left click or drag to add text.

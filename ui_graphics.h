@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <string>
 #include <string_view>
 
 enum class ControlIcon { Minimize, Maximize, Restore, Close, Settings, Update };
@@ -16,3 +17,5 @@ void FillTopRounded(HDC dc, RECT bounds, int radius, COLORREF color);
 void DrawControlIcon(HDC dc, RECT bounds, ControlIcon icon, bool hot, bool pressed, UINT dpi);
 bool WritePng(const Image& image, const wchar_t* path);
 HRESULT SavePngAs(HWND owner, const Image& image);
+// Folder picker; folder holds the start folder in and the chosen path out. False when cancelled or failed.
+bool PickFolder(HWND owner, std::wstring& folder);
