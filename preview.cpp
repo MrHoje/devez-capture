@@ -1839,7 +1839,11 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         return HTCLIENT;
     }
     case WM_SETTEXT: {
+        // DefWindowProc paints the old basic-theme caption buttons over the custom title bar unless the window looks hidden.
+        const auto style = GetWindowLongPtrW(window, GWL_STYLE);
+        SetWindowLongPtrW(window, GWL_STYLE, style & ~WS_VISIBLE);
         const auto result = DefWindowProcW(window, message, wParam, lParam);
+        SetWindowLongPtrW(window, GWL_STYLE, style);
         const auto status = StatusRect(window);  // the title is drawn in the status bar
         InvalidateRect(window, &status, FALSE);
         return result;
