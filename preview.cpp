@@ -57,6 +57,7 @@ constexpr UINT_PTR caretTimer = 1001;
 constexpr UINT_PTR autoCopyTimer = 1002;
 constexpr UINT editorReflow = WM_APP + 4;
 constexpr UINT maskFound = WM_APP + 5;
+constexpr UINT previewPresented = WM_APP + 6;
 
 enum class Tool { None, Box, Text, Stamp, Mask };
 
@@ -115,6 +116,7 @@ struct PaintBitmap {
 };
 
 std::unique_ptr<Image> latest;
+std::unique_ptr<Image> fittedView;  // latest shrunk to the fitted canvas; see FittedImage
 DragOutline draftGuide;
 std::vector<Annotation> annotations;
 std::vector<UndoEntry> history;
@@ -165,6 +167,7 @@ void SwapActive() {
     std::swap(masking, tab.masking);
     std::swap(pendingMask, tab.pendingMask);
     std::swap(autoSavePath, tab.autoSavePath);
+    fittedView.reset();
 }
 UINT textModifier = VK_MENU;
 UINT plainBoxModifier = VK_CONTROL;
@@ -343,25 +346,33 @@ RECT ThumbBox(HWND window, RECT tab) {
     return {tab.left + pad, tab.top + pad, tab.right - pad, tab.top + pad + UiScale(window, 42)};
 }
 
-// Shrunk once per capture so painting the strip only copies a few small bitmaps.
-std::unique_ptr<Image> MakeThumb(HWND window, const Image& source) {
-    const auto fit = geometry::FitImage(ImageSize(source), {0, 0, UiScale(window, 86), UiScale(window, 42)});
-    auto thumb = std::make_unique<Image>(SIZE{fit.right - fit.left, fit.bottom - fit.top});
-    if (!thumb->bitmap) return {};
+// HALFTONE reads every source pixel, so shrinking a multi-monitor capture is slow; callers keep the result.
+std::unique_ptr<Image> Shrink(const Image& source, SIZE size) {
+    auto image = std::make_unique<Image>(size);
+    if (!image->bitmap) return {};
+    bool drawn = false;
     HDC from = CreateCompatibleDC(nullptr), to = CreateCompatibleDC(nullptr);
     if (from && to) {
         const auto oldFrom = SelectObject(from, source.bitmap);
-        const auto oldTo = SelectObject(to, thumb->bitmap);
+        const auto oldTo = SelectObject(to, image->bitmap);
         SetStretchBltMode(to, HALFTONE);
         SetBrushOrgEx(to, 0, 0, nullptr);
-        const auto size = ImageSize(source);
-        StretchBlt(to, 0, 0, fit.right - fit.left, fit.bottom - fit.top, from, 0, 0, size.cx, size.cy, SRCCOPY);
+        const auto full = ImageSize(source);
+        drawn = StretchBlt(to, 0, 0, size.cx, size.cy, from, 0, 0, full.cx, full.cy, SRCCOPY) != FALSE;
+        GdiFlush();
         SelectObject(from, oldFrom);
         SelectObject(to, oldTo);
     }
     if (from) DeleteDC(from);
     if (to) DeleteDC(to);
-    return thumb;
+    if (!drawn) return {};
+    return image;
+}
+
+// Shrunk once per capture so painting the strip only copies a few small bitmaps.
+std::unique_ptr<Image> MakeThumb(HWND window, const Image& source) {
+    const auto fit = geometry::FitImage(ImageSize(source), {0, 0, UiScale(window, 86), UiScale(window, 42)});
+    return Shrink(source, {fit.right - fit.left, fit.bottom - fit.top});
 }
 
 int TabAt(HWND window, POINT point) {
@@ -1351,6 +1362,17 @@ void ZoomAt(HWND window, POINT anchor, int steps) {
     InvalidateRect(window, nullptr, FALSE);
 }
 
+// The fitted view is shrunk once and then only copied, so repaints while drawing notes skip the full-size filter.
+const Image* FittedImage(HWND window) {
+    const auto canvas = Canvas(window);
+    const SIZE size{canvas.right - canvas.left, canvas.bottom - canvas.top};
+    if (!IsRectEmpty(&zoomView) || size.cx <= 0 || size.cy <= 0 || size.cx >= ImageSize(*latest).cx) return nullptr;
+    if (!fittedView || ImageSize(*fittedView).cx != size.cx || ImageSize(*fittedView).cy != size.cy) {
+        fittedView = Shrink(*latest, size);
+    }
+    return fittedView.get();
+}
+
 void PaintPreview(HDC dc, HWND window, RECT dirty) {
     SetDCBrushColor(dc, emptyArea);
     FillRect(dc, &dirty, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -1363,11 +1385,14 @@ void PaintPreview(HDC dc, HWND window, RECT dirty) {
     const int state = SaveDC(dc);
     const auto viewport = Viewport(window);
     IntersectClipRect(dc, viewport.left, viewport.top, viewport.right, viewport.bottom);
+    const auto* shrunk = FittedImage(window);
+    const auto& source = shrunk ? *shrunk : *latest;
+    const auto from = ImageSize(source);
     // Halftone blurs enlarged pixels, so only use it when shrinking.
-    SetStretchBltMode(dc, canvas.right - canvas.left < size.cx ? HALFTONE : COLORONCOLOR);
+    SetStretchBltMode(dc, canvas.right - canvas.left < from.cx ? HALFTONE : COLORONCOLOR);
     SetBrushOrgEx(dc, 0, 0, nullptr);
     StretchDIBits(dc, canvas.left, canvas.top, canvas.right - canvas.left, canvas.bottom - canvas.top,
-                  0, 0, size.cx, size.cy, latest->pixels, &latest->info, DIB_RGB_COLORS, SRCCOPY);
+                  0, 0, from.cx, from.cy, source.pixels, &source.info, DIB_RGB_COLORS, SRCCOPY);
     // A light capture would otherwise blend into the gray empty area.
     RECT edge = canvas;
     InflateRect(&edge, 1, 1);
@@ -2039,6 +2064,12 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case maskFound:
         ApplyMasks(window, std::unique_ptr<MaskResult>(reinterpret_cast<MaskResult*>(lParam)));
         return 0;
+    case previewPresented:
+        // Posted before any input, so this still belongs to the new capture, and its maskFound can only come after.
+        StartMasking();
+        CopyImage(window, false);  // replaced by the masked image once masking finishes
+        if (!masking && !autoSavePath.empty()) SetTitle(window, SaveAutoCapture() ? L"바로 저장됨" : L"바로 저장 실패");
+        return 0;
     case previewSaveMessage: {
         if (!latest || !IsWindowEnabled(window)) return 0;
         if (masking) {
@@ -2099,6 +2130,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         if (KillTimer(window, autoCopyTimer) && !masking) CopyImage(window, false);
         preview = nullptr;
         latest.reset();
+        fittedView.reset();
         ++maskGeneration;
         masking = false;
         for (MSG pending{}; PeekMessageW(&pending, window, maskFound, maskFound, PM_REMOVE);) {
@@ -2253,20 +2285,16 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
     wheel = 0;
     selected = -1;
     latest = std::move(image);
-    tabs[activeTab].thumb = MakeThumb(preview, *latest);
     SYSTEMTIME now{};
     GetLocalTime(&now);
     swprintf_s(capturedAt, L"%04d-%02d-%02d %02d:%02d:%02d", now.wYear, now.wMonth, now.wDay,
                now.wHour, now.wMinute, now.wSecond);
     SetTitle(preview);
-    StartMasking();
-    CopyImage(preview, false);  // replaced by the masked image once masking finishes
     if (autoSave) {
         wchar_t name[48]{};
         swprintf_s(name, L"\\DevezCapture-%04d%02d%02d-%02d%02d%02d-%03d.png", now.wYear, now.wMonth, now.wDay,
                    now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
         autoSavePath = saveFolder + name;
-        if (!masking) SetTitle(preview, SaveAutoCapture() ? L"바로 저장됨" : L"바로 저장 실패");
     }
     ShowWindow(preview, IsIconic(preview) ? SW_RESTORE : SW_SHOW);
     KeepPreviewReachable(preview);
@@ -2278,6 +2306,11 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
     const bool attached = foreground && foreground != current && AttachThreadInput(current, foreground, TRUE);
     SetForegroundWindow(preview);
     if (attached) AttachThreadInput(current, foreground, FALSE);
+    // Shrunk once at the final window size, so the first paint reuses it instead of filtering the full image again.
+    const auto* shrunk = FittedImage(preview);
+    tabs[activeTab].thumb = MakeThumb(preview, shrunk ? *shrunk : *latest);
+    // The selector covers this window until the caller returns, so slower work waits for the next message.
+    PostMessageW(preview, previewPresented, 0, 0);
     RedrawWindow(preview, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
     return true;
 }

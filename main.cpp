@@ -13,6 +13,7 @@
 #include <dwmapi.h>
 #include <future>
 #include <shellapi.h>
+#include <thread>
 #include <windowsx.h>
 
 namespace {
@@ -62,6 +63,14 @@ bool paintSelection;
 bool previewWasVisible;
 std::unique_ptr<Image> backdrop;  // screen frozen when capture mode starts; selections are cut from it
 HWND frozenView;                  // shows the backdrop under the selector so the screen stops changing
+// Left-button press kept from the app below while the selector is still click-through; replayed once it takes input.
+struct HeldClick {
+    POINT down{}, up{};
+    bool pressed{}, released{};
+} held;
+HANDLE holdStop;  // set to end holdThread, whose low-level hook runs while the UI thread copies the screen
+std::thread holdThread;
+bool cursorsSwapped;  // system cursors replaced by the selector's while it is still click-through
 std::unique_ptr<UpdateInfo> pendingUpdate;  // newer release found by the last check
 bool manualCheck;
 bool installing;
@@ -124,12 +133,19 @@ void Notify(const wchar_t* message, DWORD flags = NIIF_WARNING) {
     Shell_NotifyIconW(NIM_MODIFY, &icon);
 }
 
-void CloakPreview(BOOL cloak) {
-    if (preview) DwmSetWindowAttribute(preview, DWMWA_CLOAK, &cloak, sizeof(cloak));
+// The preview stays on screen but out of screen copies; cloaking it showed the window behind it (a browser) for a moment.
+void HidePreviewFromCapture(bool hide) {
+    if (preview) SetWindowDisplayAffinity(preview, hide ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+}
+
+// The frozen screen lacks the preview, so fading it out would show the old screen over the new preview.
+void DisableFade(HWND window) {
+    const BOOL disabled = TRUE;
+    DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled));
 }
 
 void RestorePreview() {
-    CloakPreview(FALSE);
+    HidePreviewFromCapture(false);
     if (preview && previewWasVisible) ShowWindow(preview, SW_SHOWNOACTIVATE);
 }
 
@@ -143,10 +159,76 @@ void ShowResult(std::unique_ptr<Image> image, POINT anchor) {
     if (!PresentPreview(std::move(image), anchor, instance)) {
         RestorePreview();
         Notify(L"미리보기 창을 열 수 없습니다.");
-    } else CloakPreview(FALSE);
+    } else HidePreviewFromCapture(false);
+}
+
+LRESULT CALLBACK HoldClick(int code, WPARAM wParam, LPARAM lParam) {
+    if (code == HC_ACTION) {
+        const POINT point = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam)->pt;
+        if (wParam == WM_LBUTTONDOWN) {
+            if (!held.pressed) held = {point, {}, true, false};
+            return 1;
+        }
+        // An up whose down was let through (button already held at the hotkey) goes on to that app.
+        if (wParam == WM_LBUTTONUP && held.pressed) {
+            if (!held.released) {
+                held.up = point;
+                held.released = true;
+            }
+            return 1;
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+void HoldClicks() {
+    held = {};
+    holdStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!holdStop) return;
+    try {
+        holdThread = std::thread([stop = holdStop] {
+            HHOOK hook = SetWindowsHookExW(WH_MOUSE_LL, HoldClick, instance, 0);
+            while (hook && MsgWaitForMultipleObjects(1, &stop, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+                for (MSG message{}; PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE);) {}
+            }
+            if (hook) UnhookWindowsHookEx(hook);
+        });
+    } catch (...) {
+        CloseHandle(std::exchange(holdStop, nullptr));
+    }
+}
+
+void StopHoldingClicks() {
+    if (!holdStop) return;
+    SetEvent(holdStop);
+    if (holdThread.joinable()) holdThread.join();
+    CloseHandle(std::exchange(holdStop, nullptr));
+}
+
+// The selector takes the mouse only once the screen is copied, so until then every system cursor shows its shape.
+// Undone by reloading the user's cursor scheme; a crash in between leaves it until the next sign-in.
+void ShowCursorEverywhere(LPCWSTR shape) {
+    const LPCWSTR shapes[] = {IDC_ARROW,   IDC_IBEAM,    IDC_WAIT,    IDC_CROSS,  IDC_UPARROW,
+                              IDC_SIZENWSE, IDC_SIZENESW, IDC_SIZEWE,  IDC_SIZENS, IDC_SIZEALL,
+                              IDC_NO,      IDC_HAND,     IDC_APPSTARTING, IDC_HELP};
+    const HCURSOR source = LoadCursorW(nullptr, shape);
+    if (!source) return;
+    for (const auto id : shapes) {
+        if (id == shape) continue;
+        const HCURSOR copy = CopyCursor(source);  // SetSystemCursor destroys the handle it is given
+        if (!copy) continue;
+        if (SetSystemCursor(copy, static_cast<DWORD>(reinterpret_cast<ULONG_PTR>(id)))) cursorsSwapped = true;
+        else DestroyCursor(copy);
+    }
+}
+
+void RestoreSystemCursors() {
+    if (std::exchange(cursorsSwapped, false)) SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0);
 }
 
 void CloseSelector() {
+    StopHoldingClicks();  // every failed start ends here, and a hook left on would swallow all clicks
+    RestoreSystemCursors();
     HWND window = selector;
     selector = nullptr;
     dragging = false;
@@ -155,8 +237,9 @@ void CloseSelector() {
     backdrop.reset();
     selectionGuide.Clear();
     selectionShade.Clear();
-    if (window) DestroyWindow(window);
+    // Frozen screen first: a frame between the two shows the preview dimmed instead of the old screen undimmed.
     if (frozenView) DestroyWindow(std::exchange(frozenView, nullptr));
+    if (window) DestroyWindow(window);
     UnregisterHotKey(host, escapeHotkey);
 }
 
@@ -212,7 +295,8 @@ struct WindowTarget {
 
 BOOL CALLBACK FindTarget(HWND window, LPARAM parameter) {
     auto& target = *reinterpret_cast<WindowTarget*>(parameter);
-    if (window == selector || window == frozenView || window == GetShellWindow() || window == GetDesktopWindow() ||
+    // The preview is left out of the frozen screen, so the window under it there is the one to pick.
+    if (window == selector || window == frozenView || window == preview || window == GetShellWindow() || window == GetDesktopWindow() ||
         !IsWindowVisible(window) || IsIconic(window)) return TRUE;
     RECT bounds{};
     if (!GetWindowRect(window, &bounds) || !PtInRect(&bounds, target.point)) return TRUE;
@@ -400,10 +484,11 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
     case WM_CLOSE:
     case WM_CANCELMODE:
         if (window == selector) {
-            CloseSelector();
             // A capture cancelled with Esc or right-click leaves the preview closed instead of bringing it back.
+            // Hidden before the frozen screen goes, which would otherwise uncover it for a moment.
             if (preview) ShowWindow(preview, SW_HIDE);
-            CloakPreview(FALSE);
+            CloseSelector();
+            HidePreviewFromCapture(false);
         }
         return 0;
     case WM_CAPTURECHANGED:
@@ -421,8 +506,8 @@ void BeginCapture(Mode mode) {
     // A preview hidden with X must stay hidden when this capture is cancelled.
     if (!selector) previewWasVisible = preview && IsWindowVisible(preview);
     CloseSelector();
-    // Cloak instead of hiding: hiding the active preview hands activation to the window below and raises it.
-    CloakPreview(TRUE);
+    // Not hidden: hiding the active preview hands activation to the window below and raises it.
+    HidePreviewFromCapture(true);
 
     const auto desktop = VirtualDesktop();
     if (mode == Mode::Screen) {
@@ -435,7 +520,11 @@ void BeginCapture(Mode mode) {
 
     selectionMode = mode;
     selectionDesktop = desktop;
+    const LPCWSTR shape = mode == Mode::Window ? IDC_HAND : IDC_CROSS;
     // Click-through and inactive until the screen is copied, so the app below keeps its hover style and open menus.
+    // A quick drag started meanwhile would land on that app, so its clicks are held for the selector.
+    ShowCursorEverywhere(shape);
+    HoldClicks();
     selector = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
                                selectorClass, nullptr, WS_POPUP,
                                desktop.left, desktop.top, desktop.right - desktop.left,
@@ -449,6 +538,7 @@ void BeginCapture(Mode mode) {
     // Without this the shell takes the monitor-covering selector for a fullscreen app and drops the taskbars
     // below other windows, so whatever sat behind them pops up.
     SetPropW(selector, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
+    DisableFade(selector);
     // Left out of screen copies, so the dim shows at once and the slow full-desktop copy (~120ms on 4 monitors) runs under it.
     SetWindowDisplayAffinity(selector, WDA_EXCLUDEFROMCAPTURE);
     ShowWindow(selector, SW_SHOWNA);
@@ -467,6 +557,7 @@ void BeginCapture(Mode mode) {
         return;
     }
     SetPropW(frozenView, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
+    DisableFade(frozenView);
     SetWindowPos(frozenView, selector, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     UpdateWindow(frozenView);
     SetWindowLongPtrW(selector, GWL_EXSTYLE,
@@ -477,6 +568,21 @@ void BeginCapture(Mode mode) {
     if (mode == Mode::Window) {
         POINT cursor{};
         if (GetCursorPos(&cursor)) HighlightWindow(cursor);
+    }
+    StopHoldingClicks();
+    // Last, since a finished click captures and closes the selector. A held button's later up comes in as usual.
+    if (held.pressed) {
+        POINT down = held.down;
+        ScreenToClient(selector, &down);
+        SendMessageW(selector, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(down.x, down.y));
+    }
+    // A selector holding the mouse is never asked for its cursor, and otherwise only on the next move.
+    SetCursor(LoadCursorW(nullptr, shape));
+    RestoreSystemCursors();  // after SetCursor, so the cursor never shows the app's arrow in between
+    if (held.released) {
+        POINT up = held.up;
+        ScreenToClient(selector, &up);
+        SendMessageW(selector, WM_LBUTTONUP, 0, MAKELPARAM(up.x, up.y));
     }
 }
 
