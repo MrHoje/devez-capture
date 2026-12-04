@@ -144,6 +144,8 @@ void HidePreviewFromCapture(bool hide) {
     // The exclusion leaves the DWM shadow and edge in screen copies: an empty window outline on the frozen screen.
     const DWMNCRENDERINGPOLICY frame = hide ? DWMNCRP_DISABLED : DWMNCRP_USEWINDOWSTYLE;
     DwmSetWindowAttribute(preview, DWMWA_NCRENDERING_POLICY, &frame, sizeof(frame));
+    // With the policy off, Windows paints its basic-theme caption buttons over the custom title bar.
+    if (!hide) RedrawWindow(preview, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
 }
 
 // The frozen screen lacks the preview, so fading it out would show the old screen over the new preview.
