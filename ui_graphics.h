@@ -12,6 +12,8 @@ void ReleaseAppFont();
 // Annotations keep grayscale AA: ClearType fringes would be baked into saved PNGs.
 HFONT AppFont(int height, DWORD quality = ANTIALIASED_QUALITY);
 void DrawStamp(HDC dc, RECT bounds, std::wstring_view number, COLORREF color);
+// Anti-aliased line from tail to tip ending in a filled head `head` pixels long.
+void DrawArrow(HDC dc, POINT tail, POINT tip, int width, int head, COLORREF color);
 // Anti-aliased rounded rect; a border equal to the fill draws none.
 void FillRounded(HDC dc, RECT bounds, int radius, COLORREF color, COLORREF border);
 void DrawControlIcon(HDC dc, RECT bounds, ControlIcon icon, bool hot, bool pressed, UINT dpi);

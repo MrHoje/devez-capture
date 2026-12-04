@@ -46,6 +46,7 @@ constexpr wchar_t stampKey[] = L"StampSize";
 // Stamp modifier key (the variable names still say text from when this key drew text).
 constexpr wchar_t textModifierKey[] = L"StampKey";
 constexpr wchar_t plainBoxKey[] = L"PlainBoxKey";
+constexpr wchar_t arrowKey[] = L"ArrowKey";
 constexpr COLORREF emptyArea = RGB(224, 224, 224);
 constexpr COLORREF selectionFrame = RGB(0, 120, 215);
 constexpr COLORREF windowBorder = RGB(112, 112, 112);
@@ -59,7 +60,7 @@ constexpr UINT editorReflow = WM_APP + 4;
 constexpr UINT maskFound = WM_APP + 5;
 constexpr UINT previewPresented = WM_APP + 6;
 
-enum class Tool { None, Box, Text, Stamp, Mask };
+enum class Tool { None, Box, Text, Stamp, Mask, Arrow };
 
 struct MaskResult {
     unsigned generation;
@@ -91,6 +92,24 @@ struct Annotation {
     std::wstring text;
     bool filled{};  // Box only: painted solid in the note color
 };
+// An arrow keeps its tail in bounds' left/top and its tip in right/bottom, so its bounds may be inverted.
+
+constexpr RECT Normalized(RECT bounds) { return geometry::DragBounds({bounds.left, bounds.top}, {bounds.right, bounds.bottom}); }
+// Head length in image pixels for an arrow drawn `size` thick.
+constexpr int ArrowHead(int size) { return std::max(12, size * 5); }
+
+// Squared distance from a point to the segment a-b, for picking thin arrows.
+constexpr long long SegmentDistance2(POINT a, POINT b, POINT p) {
+    const long long dx = b.x - a.x, dy = b.y - a.y, px = p.x - a.x, py = p.y - a.y;
+    const long long length = dx * dx + dy * dy;
+    const long long t = length ? std::clamp(px * dx + py * dy, 0LL, length) : 0;
+    // Scaled by length so the projection stays in integers.
+    const long long ex = px * (length ? length : 1) - t * dx, ey = py * (length ? length : 1) - t * dy;
+    return length ? (ex * ex + ey * ey) / (length * length) : px * px + py * py;
+}
+
+static_assert(SegmentDistance2({0, 0}, {10, 0}, {5, 3}) == 9 && SegmentDistance2({0, 0}, {10, 0}, {13, 4}) == 25 &&
+              SegmentDistance2({5, 5}, {5, 5}, {8, 9}) == 25 && Normalized({10, 20, 0, 5}).left == 0);
 
 enum class Change { Add, Remove, Edit };
 struct UndoEntry {
@@ -171,6 +190,7 @@ void SwapActive() {
 }
 UINT textModifier = VK_MENU;
 UINT plainBoxModifier = VK_CONTROL;
+UINT arrowModifier = VK_SHIFT;
 int wheel = 0;
 int wheelNote = -1;
 size_t wheelHistory;
@@ -459,6 +479,31 @@ void PaintTabs(HDC dc, HWND window, RECT dirty) {
         }
     }
     if (regular) {
+        // Modifier legend at the strip's right end, drawn only where the tabs leave room for it.
+        SelectObject(dc, regular);
+        const auto name = [](UINT key) {
+            for (const auto& [vk, label] : textKeys) if (vk == key) return std::wstring(label);
+            return std::wstring();
+        };
+        const std::wstring lines[] = {L"번호 없는 사각형  " + name(plainBoxModifier) + L"+드래그",
+                                      L"스탬프  " + name(textModifier) + L"+클릭", L"화살표  " + name(arrowModifier) + L"+드래그"};
+        const LONG inset = UiScale(window, 6), gap = UiScale(window, 12);
+        const RECT room{tabs.empty() ? strip.left + gap : TabRect(window, static_cast<int>(tabs.size()) - 1).right + gap,
+                        strip.top + inset, strip.right - gap, strip.bottom - inset};
+        LONG widest = 0;
+        for (const auto& text : lines) {
+            RECT measured{};
+            DrawTextW(dc, text.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            widest = std::max(widest, measured.right);
+        }
+        if (room.right - room.left >= widest) {
+            SetTextColor(dc, RGB(112, 112, 112));
+            const LONG height = (room.bottom - room.top) / static_cast<LONG>(std::size(lines));
+            for (size_t i = 0; i < std::size(lines); ++i) {
+                RECT row{room.left, room.top + static_cast<LONG>(i) * height, room.right, room.top + static_cast<LONG>(i + 1) * height};
+                DrawTextW(dc, lines[i].c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+            }
+        }
         SelectObject(dc, originalFont);
         DeleteObject(regular);
     }
@@ -563,6 +608,11 @@ void DrawBox(HDC dc, RECT box, int thickness) {
 
 void DrawAnnotation(HDC dc, const Annotation& note, RECT canvas, SIZE source) {
     const auto box = ToCanvas(note.bounds, canvas, source);
+    if (note.tool == Tool::Arrow) {
+        DrawArrow(dc, {box.left, box.top}, {box.right, box.bottom}, Scaled(note.size, canvas, source),
+                  Scaled(ArrowHead(note.size), canvas, source), noteColor);
+        return;
+    }
     if (IsRectEmpty(&box)) return;
     if (note.tool == Tool::Mask) {
         // A solid fill, unlike a mosaic, leaves no pixels to reconstruct digits from.
@@ -1146,6 +1196,11 @@ void KeepPreviewReachable(HWND window) {
 }
 
 void UpdateDraft(POINT point, RECT canvas) {
+    if (draft.tool == Tool::Arrow) {
+        draft.bounds = {dragStart.x, dragStart.y, std::clamp(point.x, canvas.left, canvas.right - 1),
+                        std::clamp(point.y, canvas.top, canvas.bottom - 1)};
+        return;
+    }
     draft.bounds = {
         std::clamp(std::min(dragStart.x, point.x), canvas.left, canvas.right),
         std::clamp(std::min(dragStart.y, point.y), canvas.top, canvas.bottom),
@@ -1165,14 +1220,16 @@ void DrawTextFrame(HDC dc, RECT bounds) {
 }
 
 // Drags shorter than this on either side count as clicks, so a slight hand shake never draws a border.
-bool DraftBigEnough(RECT bounds, HWND window) {
+bool DraftBigEnough(const Annotation& note, HWND window) {
     const int least = MulDiv(5, GetDpiForWindow(window), 96);
-    return bounds.right - bounds.left >= least && bounds.bottom - bounds.top >= least;
+    const LONG width = std::abs(note.bounds.right - note.bounds.left), height = std::abs(note.bounds.bottom - note.bounds.top);
+    // An arrow is a line, so only its length counts.
+    return note.tool == Tool::Arrow ? std::max(width, height) >= least : width >= least && height >= least;
 }
 
 void MoveDraftGuide(HWND window, RECT canvas) {
     if (paintDraft) return;
-    if (!DraftBigEnough(draft.bounds, window)) {
+    if (!DraftBigEnough(draft, window)) {
         draftGuide.Clear();
         return;
     }
@@ -1192,8 +1249,12 @@ static_assert(HitsNote({0, 0, 100, 100}, 3, {-2, 50}) && HitsNote({0, 0, 100, 10
 int HitNote(POINT point, Tool tool = Tool::None, LONG slop = 0) {
     for (int i = static_cast<int>(annotations.size()) - 1; i >= 0; --i) {
         const auto& note = annotations[i];
-        if ((tool == Tool::None || note.tool == tool) &&
-            HitsNote(note.bounds, slop, point)) return i;
+        if (tool != Tool::None && note.tool != tool) continue;
+        if (note.tool == Tool::Arrow) {
+            const LONG reach = slop + note.size;
+            if (SegmentDistance2({note.bounds.left, note.bounds.top}, {note.bounds.right, note.bounds.bottom}, point) <=
+                static_cast<long long>(reach) * reach) return i;
+        } else if (HitsNote(note.bounds, slop, point)) return i;
     }
     return -1;
 }
@@ -1210,11 +1271,15 @@ int NoteAt(POINT point) {
 }
 
 // Canvas pixels the selected note's frame and handles sit on.
+// An arrow's frame is its tail and tip, where handles 0 and 4 sit.
 RECT SelectionFrame(RECT canvas) {
     auto frame = ToCanvas(annotations[selected].bounds, canvas, ImageSize(*latest));
+    if (annotations[selected].tool == Tool::Arrow) return {frame.left, frame.top, frame.right + 1, frame.bottom + 1};
     InflateRect(&frame, 1, 1);
     return frame;
 }
+
+bool HasHandle(int handle) { return annotations[selected].tool != Tool::Arrow || handle % 4 == 0; }
 
 constexpr RECT HandleRect(RECT frame, int handle, LONG half) {
     const auto side = handleSides[handle];
@@ -1229,7 +1294,7 @@ int HandleAt(POINT point) {
     const auto frame = SelectionFrame(canvas);
     for (int i = 0; i < static_cast<int>(handleSides.size()); ++i) {
         const auto grab = HandleRect(frame, i, UiScale(preview, 5));
-        if (PtInRect(&grab, point)) return i;
+        if (HasHandle(i) && PtInRect(&grab, point)) return i;
     }
     return -1;
 }
@@ -1256,12 +1321,13 @@ void Select(int index) {
 
 // Canvas pixels a note can paint, including text that runs past its box and the selection frame.
 RECT NoteArea(const Annotation& note, RECT canvas, SIZE source) {
-    auto area = ToCanvas(note.bounds, canvas, source);
+    auto area = Normalized(ToCanvas(note.bounds, canvas, source));
     if (note.tool == Tool::Box) {
         const auto stamp = ToCanvas(BoxStampBounds(note.bounds, note.size, source), canvas, source);
         UnionRect(&area, &area, &stamp);
     }
-    const int room = Scaled(note.size, canvas, source) + UiScale(preview, 8);  // covers the resize handles
+    // Covers the resize handles and an arrow's head.
+    const int room = Scaled(note.tool == Tool::Arrow ? ArrowHead(note.size) : note.size, canvas, source) + UiScale(preview, 8);
     InflateRect(&area, room, room);
     return area;
 }
@@ -1292,8 +1358,14 @@ void UpdateAdjustment(POINT point) {
     RECT bounds = before.bounds;
     int size = before.size;
     if (adjustment.handle < 0) {
-        OffsetRect(&bounds, std::clamp(dx, -bounds.left, source.cx - bounds.right),
-                   std::clamp(dy, -bounds.top, source.cy - bounds.bottom));
+        const auto box = Normalized(bounds);
+        OffsetRect(&bounds, std::clamp(dx, -box.left, source.cx - box.right), std::clamp(dy, -box.top, source.cy - box.bottom));
+    } else if (before.tool == Tool::Arrow) {
+        // Handle 0 drags the tail and handle 4 the tip.
+        auto& x = adjustment.handle ? bounds.right : bounds.left;
+        auto& y = adjustment.handle ? bounds.bottom : bounds.top;
+        x = std::clamp(x + dx, 0L, source.cx - 1);
+        y = std::clamp(y + dy, 0L, source.cy - 1);
     } else if (const auto side = handleSides[adjustment.handle];
                before.tool == Tool::Text || before.tool == Tool::Stamp) {
         // Text and stamps scale as a whole: pulling the handle outward grows them and the opposite side stays put.
@@ -1404,12 +1476,13 @@ void PaintPreview(HDC dc, HWND window, RECT dirty) {
     if (!editor && selected >= 0 && selected < static_cast<int>(annotations.size())) {
         const auto border = SelectionFrame(canvas);
         const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-        // A box already outlines itself, so only other notes get the blue selection frame.
-        if (annotations[selected].tool != Tool::Box) {
+        // Boxes and arrows already outline themselves, so only other notes get the blue selection frame.
+        if (annotations[selected].tool != Tool::Box && annotations[selected].tool != Tool::Arrow) {
             SetDCBrushColor(dc, selectionFrame);
             FrameRect(dc, &border, brush);
         }
         for (int i = 0; i < static_cast<int>(handleSides.size()); ++i) {
+            if (!HasHandle(i)) continue;
             const auto handle = HandleRect(border, i, UiScale(window, 3));
             SetDCBrushColor(dc, RGB(255, 255, 255));
             FillRect(dc, &handle, brush);
@@ -1425,8 +1498,14 @@ void PaintPreview(HDC dc, HWND window, RECT dirty) {
 }
 
 void DrawDraft(HDC dc, HWND window) {
-    if (!paintDraft || !DraftBigEnough(draft.bounds, window)) return;
-    if (draft.tool == Tool::Box) DrawBox(dc, draft.bounds, Scaled(draft.size, Canvas(window), ImageSize(*latest)));
+    if (!paintDraft || !DraftBigEnough(draft, window)) return;
+    const auto canvas = Canvas(window);
+    const auto source = ImageSize(*latest);
+    if (draft.tool == Tool::Box) DrawBox(dc, draft.bounds, Scaled(draft.size, canvas, source));
+    if (draft.tool == Tool::Arrow) {
+        DrawArrow(dc, {draft.bounds.left, draft.bounds.top}, {draft.bounds.right, draft.bounds.bottom},
+                  Scaled(draft.size, canvas, source), Scaled(ArrowHead(draft.size), canvas, source), noteColor);
+    }
     if (draft.tool == Tool::Text) DrawTextFrame(dc, draft.bounds);
 }
 
@@ -1767,6 +1846,17 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             InvalidateRect(window, nullptr, FALSE);
             return 0;
         }
+        if (GetKeyState(static_cast<int>(arrowModifier)) < 0) {
+            // Arrow key + drag draws an arrow from the press to the release, even over other notes.
+            Select(-1);
+            if (!PtInRect(&canvas, point)) return 0;
+            dragStart = point;
+            draft = {{point.x, point.y, point.x, point.y}, Tool::Arrow, std::max(1, ScreenSize(stroke, ScreenShortSide())), {}};
+            paintDraft = true;  // painted in the window; the layered drag guide only draws rectangles
+            wheel = 0;
+            SetCapture(window);
+            return 0;
+        }
         const int handle = HandleAt(point);
         const int hit = handle >= 0 ? selected : NoteAt(point);
         Select(hit);
@@ -1825,8 +1915,13 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             if (!EqualRect(&previous, &draft.bounds)) {
                 MoveDraftGuide(window, canvas);
                 if (paintDraft) {
-                    RECT dirty{};
-                    UnionRect(&dirty, &previous, &draft.bounds);
+                    RECT dirty = Normalized(previous);
+                    const auto next = Normalized(draft.bounds);
+                    UnionRect(&dirty, &dirty, &next);
+                    if (draft.tool == Tool::Arrow) {
+                        const int head = Scaled(ArrowHead(draft.size), canvas, ImageSize(*latest)) + 2;
+                        InflateRect(&dirty, head, head);
+                    }
                     InvalidateRect(window, &dirty, FALSE);
                 }
             }
@@ -1834,7 +1929,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         return 0;
     case WM_SETCURSOR:
         if (reinterpret_cast<HWND>(wParam) == window && LOWORD(lParam) == HTCLIENT &&
-            GetKeyState(static_cast<int>(textModifier)) >= 0) {
+            GetKeyState(static_cast<int>(textModifier)) >= 0 && GetKeyState(static_cast<int>(arrowModifier)) >= 0) {
             POINT point{};
             GetCursorPos(&point);
             ScreenToClient(window, &point);
@@ -1875,8 +1970,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             FinishAdjustment(true);
             return 0;
         }
-        // Right button draws text and left draws boxes; the other button's release must not end the draft.
-        if (draft.tool == (right ? Tool::Text : Tool::Box)) {
+        // Right button draws text and left draws boxes and arrows; the other button's release must not end the draft.
+        if (right ? draft.tool == Tool::Text : draft.tool == Tool::Box || draft.tool == Tool::Arrow) {
             const auto tool = draft.tool;
             const auto canvas = Canvas(window);
             UpdateDraft({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, canvas);
@@ -1889,9 +1984,14 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             const auto bounds = note.bounds;
             const auto source = ImageSize(*latest);
             const auto anchor = geometry::ImagePixelAt(dragStart, canvas, source);
-            const bool valid = DraftBigEnough(bounds, window);
+            const bool valid = DraftBigEnough(note, window);
             note.bounds = {};
-            if (valid) {
+            if (valid && tool == Tool::Arrow) {
+                const auto tail = ToImage({bounds.left, bounds.top}, canvas, source);
+                const auto tip = ToImage({bounds.right, bounds.bottom}, canvas, source);
+                note.bounds = {std::min(tail.x, source.cx - 1), std::min(tail.y, source.cy - 1),
+                               std::min(tip.x, source.cx - 1), std::min(tip.y, source.cy - 1)};
+            } else if (valid) {
                 const auto start = ToImage({bounds.left, bounds.top}, canvas, source);
                 const auto end = ToImage({bounds.right, bounds.bottom}, canvas, source);
                 const LONG x = std::min(start.x, source.cx - 1);
@@ -1904,7 +2004,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                 // The click lands on the box's vertical middle, not its top edge; the image top still bounds it.
                 OffsetRect(&note.bounds, 0, -std::min((note.bounds.bottom - note.bounds.top) / 2, note.bounds.top));
             }
-            const bool adding = !IsRectEmpty(&note.bounds);
+            const bool adding = tool == Tool::Arrow ? valid : !IsRectEmpty(&note.bounds);
             if (adding) {
                 annotations.push_back(std::move(note));
                 selected = static_cast<int>(annotations.size()) - 1;
@@ -1915,7 +2015,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                     selected = -1;
                 }
             } else if (adding) {
-                if (GetKeyState(static_cast<int>(plainBoxModifier)) >= 0) annotations[selected].text = std::to_wstring(NextStamp(Tool::Box));
+                if (tool == Tool::Box && GetKeyState(static_cast<int>(plainBoxModifier)) >= 0) annotations[selected].text = std::to_wstring(NextStamp(Tool::Box));
                 history.push_back({Change::Add, selected, {}});
                 ScheduleAutoCopy();
             }
@@ -2040,8 +2140,9 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             // Each paste lands a step down-right of the last so copies do not stack invisibly.
             const auto source = ImageSize(*latest);
             auto& from = copiedNote->bounds;
-            const LONG dx = std::clamp(20L, -from.left, source.cx - from.right);
-            const LONG dy = std::clamp(20L, -from.top, source.cy - from.bottom);
+            const auto box = Normalized(from);
+            const LONG dx = std::clamp(20L, -box.left, source.cx - box.right);
+            const LONG dy = std::clamp(20L, -box.top, source.cy - box.bottom);
             OffsetRect(&from, dx, dy);
             auto note = *copiedNote;
             if (!note.text.empty()) note.text = std::to_wstring(NextStamp(note.tool));
@@ -2205,10 +2306,7 @@ void SetTextKey(UINT key) {
     textModifier = key;
     const DWORD value = key;
     RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, textModifierKey, REG_DWORD, &value, sizeof(value));
-    if (preview) {
-        const auto title = CaptionRect(preview);
-        InvalidateRect(preview, &title, FALSE);
-    }
+    if (preview) InvalidateRect(preview, nullptr, FALSE);  // the tab strip lists the keys
 }
 
 UINT PlainBoxKey() { return plainBoxModifier; }
@@ -2217,6 +2315,16 @@ void SetPlainBoxKey(UINT key) {
     plainBoxModifier = key;
     const DWORD value = key;
     RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, plainBoxKey, REG_DWORD, &value, sizeof(value));
+    if (preview) InvalidateRect(preview, nullptr, FALSE);
+}
+
+UINT ArrowKey() { return arrowModifier; }
+
+void SetArrowKey(UINT key) {
+    arrowModifier = key;
+    const DWORD value = key;
+    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, arrowKey, REG_DWORD, &value, sizeof(value));
+    if (preview) InvalidateRect(preview, nullptr, FALSE);
 }
 
 bool RegisterPreview(HINSTANCE instance) {
@@ -2245,6 +2353,13 @@ bool RegisterPreview(HINSTANCE instance) {
         (value == VK_MENU || value == VK_CONTROL || value == VK_SHIFT)) plainBoxModifier = value;
     // An older stamp key may already be Ctrl; the two keys must differ or the stamp would swallow every box.
     if (plainBoxModifier == textModifier) plainBoxModifier = textModifier == VK_CONTROL ? VK_MENU : VK_CONTROL;
+    bytes = sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, arrowKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
+        (value == VK_MENU || value == VK_CONTROL || value == VK_SHIFT)) arrowModifier = value;
+    // Unset or clashing, the arrow takes whichever of Alt, Ctrl and Shift the other two leave free.
+    if (arrowModifier == textModifier || arrowModifier == plainBoxModifier) {
+        for (const auto& [key, name] : textKeys) if (key != textModifier && key != plainBoxModifier) arrowModifier = key;
+    }
     bytes = sizeof(value);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, colorKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
         value <= 0xffffff) noteColor = value;

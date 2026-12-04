@@ -588,10 +588,11 @@ void BeginCapture(Mode mode) {
 
 INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
     if (message == WM_INITDIALOG) {
-        std::wstring textKey = L"Alt", plainKey = L"Ctrl";
+        std::wstring textKey = L"Alt", plainKey = L"Ctrl", arrowKey = L"Shift";
         for (const auto& [key, name] : textKeys) {
             if (key == TextKey()) textKey = name;
             if (key == PlainBoxKey()) plainKey = name;
+            if (key == ArrowKey()) arrowKey = name;
         }
         std::wstring help = L"★★ 클립보드는 항상 최신 결과로 바로 바뀝니다 ★★\r\n"
                             L"  • 캡처하는 즉시 이미지가 클립보드에 들어갑니다. 바로 붙여넣으세요.\r\n"
@@ -611,6 +612,7 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
                 L"  • 왼쪽 드래그: 사각형    오른쪽 클릭·드래그: 텍스트\r\n"
                 L"  • " + textKey + L" + 왼쪽 클릭: 번호 스탬프\r\n"
                 L"  • " + plainKey + L" + 왼쪽 드래그: 번호 없는 사각형\r\n"
+                L"  • " + arrowKey + L" + 왼쪽 드래그: 화살표\r\n"
                 L"  • 클릭: 선택    끌기: 이동    핸들 끌기: 크기    Delete: 삭제\r\n"
                 L"  • 더블클릭: 텍스트 수정, 사각형 안 채우기 켜기/끄기\r\n"
                 L"  • 휠: 두께·글자·스탬프 크기    Ctrl+Z: 되돌리기\r\n"

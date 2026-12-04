@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -204,6 +205,31 @@ void FillRounded(HDC dc, RECT bounds, int radius, COLORREF color, COLORREF borde
             const Pen edge(Color(255, GetRValue(border), GetGValue(border), GetBValue(border)), 1.0f);
             graphics.DrawPath(&edge, &shape);
         }
+    }
+    SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
+}
+
+void DrawArrow(HDC dc, POINT tail, POINT tip, int width, int head, COLORREF color) {
+    const float dx = float(tip.x - tail.x), dy = float(tip.y - tail.y);
+    const float length = std::sqrt(dx * dx + dy * dy);
+    if (length < 1 || !StartGraphics()) return;
+    POINT origin{};
+    SetViewportOrgEx(dc, 0, 0, &origin);
+    {
+        Graphics graphics(dc);
+        graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+        graphics.TranslateTransform(float(origin.x), float(origin.y));
+        const Color ink(255, GetRValue(color), GetGValue(color), GetBValue(color));
+        const float h = std::min(float(head), length), ux = dx / length, uy = dy / length;
+        const PointF base(tip.x - ux * h, tip.y - uy * h);
+        // The shaft stops inside the head so its square end never pokes past the sides.
+        Pen shaft(ink, float(width));
+        shaft.SetStartCap(LineCapRound);
+        graphics.DrawLine(&shaft, PointF(float(tail.x), float(tail.y)), PointF(base.X + ux * h / 2, base.Y + uy * h / 2));
+        const PointF wings[] = {PointF(float(tip.x), float(tip.y)), PointF(base.X - uy * h * 0.45f, base.Y + ux * h * 0.45f),
+                                PointF(base.X + uy * h * 0.45f, base.Y - ux * h * 0.45f)};
+        const SolidBrush fill(ink);
+        graphics.FillPolygon(&fill, wings, 3);
     }
     SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
 }

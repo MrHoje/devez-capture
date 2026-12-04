@@ -31,3 +31,6 @@ void SetTextKey(UINT key);
 // Virtual key held while drawing a box to leave it without a number.
 UINT PlainBoxKey();
 void SetPlainBoxKey(UINT key);
+// Virtual key held while dragging to draw an arrow.
+UINT ArrowKey();
+void SetArrowKey(UINT key);
