@@ -1,6 +1,7 @@
 #include "capture.h"
 #include "geometry.h"
 #include "mask.h"
+#include "recorder.h"
 #include "resource.h"
 #include "ui_graphics.h"
 #include "update.h"
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <chrono>
 #include <thread>
 #include <objidl.h>
 #include <gdiplus.h>
@@ -36,6 +38,11 @@ void CheckGeometry() {
     Check(Same(DesktopSelection(desktop, {-30, -20}, {7000, 4500}), desktop), "overshoot clipped to virtual screen");
     const auto empty = DesktopSelection(desktop, {10, 10}, {10, 20});
     Check(IsRectEmpty(&empty), "zero-width selection");
+    constexpr RECT work{0, 0, 1920, 1040};
+    Check(Same(StopButtonBounds({100, 100, 500, 400}, work, {90, 30}, 8), {255, 408, 345, 438}), "stop button centered under the box");
+    Check(Same(StopButtonBounds({100, 600, 1920, 1040}, work, {90, 30}, 8), {965, 562, 1055, 592}), "stop button over a box at the bottom");
+    Check(Same(StopButtonBounds({0, 0, 1920, 1040}, work, {90, 30}, 8), {915, 1002, 1005, 1032}), "stop button inside a full-screen box");
+    Check(Same(StopButtonBounds({1880, 100, 1920, 400}, work, {90, 30}, 8), {1830, 408, 1920, 438}), "stop button kept on screen");
     Check(Same(MonitorPixels(across, primary), {200, 150, 1200, 1050}), "4K segment offset in capture");
     Check(Same(MonitorPixels(across, left), {0, 330, 200, 1050}), "left 1080p segment offset in capture");
     Check(Same(MonitorPixels(across, above), {740, 0, 1200, 150}), "upper display segment offset in capture");
@@ -190,6 +197,24 @@ void CheckUpdateJson() {
     Check(NewerVersion(L"1.2.10", L"1.2.9") && !NewerVersion(L"1.2.9", L"1.2.10") && !NewerVersion(L"1.0.0", L"1.0.0"),
           "versions compare numerically");
 }
+
+// Odd sizes are trimmed to even ones, which H.264 needs.
+void CheckRecording() {
+    Check(StartRecording({0, 0, 65, 49}, RGB(255, 0, 0), nullptr, 0), "start recording a screen area");
+    Check(Recording() && !StartRecording({0, 0, 64, 48}, RGB(255, 0, 0), nullptr, 0), "one recording at a time");
+    std::this_thread::sleep_for(std::chrono::milliseconds(400));
+    auto path = StopRecording();
+    WIN32_FILE_ATTRIBUTE_DATA file{};
+    Check(!path.empty() && GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &file) && file.nFileSizeLow > 0 &&
+          !Recording(), "recording writes an MP4");
+    if (path.empty()) return;
+    // Replaces the clipboard with the test clip.
+    const auto recorded = path;
+    Check(CopyVideoToClipboard(nullptr, path) && path != recorded && path.ends_with(L".mp4") &&
+          GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(recorded.c_str()) == INVALID_FILE_ATTRIBUTES &&
+          IsClipboardFormatAvailable(CF_HDROP), "recording copied to the clipboard as a dated file");
+    DeleteFileW(path.c_str());
+}
 }
 
 int main() {
@@ -200,7 +225,8 @@ int main() {
     CheckPngAndIcon();
     CheckStampInk();
     CheckMasking();
+    CheckRecording();
     ReleaseAppFont();
-    if (passed) std::puts("4K PNG, mixed-DPI geometry, display layouts, ICO and masking checks passed");
+    if (passed) std::puts("4K PNG, mixed-DPI geometry, display layouts, ICO, masking and recording checks passed");
     return passed ? 0 : 1;
 }

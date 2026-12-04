@@ -47,10 +47,10 @@ constexpr wchar_t stampKey[] = L"StampSize";
 constexpr wchar_t textModifierKey[] = L"StampKey";
 constexpr wchar_t plainBoxKey[] = L"PlainBoxKey";
 constexpr wchar_t arrowKey[] = L"ArrowKey";
-constexpr COLORREF emptyArea = RGB(224, 224, 224);
+constexpr COLORREF emptyArea = RGB(232, 232, 232);  // gray only: the image shadow is mixed from its red channel
 constexpr COLORREF selectionFrame = RGB(0, 120, 215);
 constexpr COLORREF windowBorder = RGB(112, 112, 112);
-constexpr COLORREF imageBorder = RGB(176, 176, 176);
+constexpr COLORREF headerLine = RGB(224, 224, 224);  // under the tab strip and over the status bar
 // Box, stamp and text share one color; the key keeps the name the border color was saved under.
 constexpr wchar_t colorKey[] = L"BorderColor";
 COLORREF noteColor = red;
@@ -237,7 +237,22 @@ int UiScale(HWND window, int pixels) {
 RECT CaptionRect(HWND window) {
     RECT client{};
     GetClientRect(window, &client);
-    client.bottom = std::min<LONG>(client.bottom, UiScale(window, 32));
+    client.bottom = std::min<LONG>(client.bottom, UiScale(window, 36));
+    return client;
+}
+
+// The tabs' own row under the title bar.
+RECT TabStrip(HWND window) {
+    RECT strip = CaptionRect(window);
+    strip.top = strip.bottom;
+    strip.bottom += UiScale(window, 80);
+    return strip;
+}
+
+RECT StatusRect(HWND window) {
+    RECT client{};
+    GetClientRect(window, &client);
+    client.top = std::max<LONG>(TabStrip(window).bottom, client.bottom - UiScale(window, 30));
     return client;
 }
 
@@ -293,16 +308,16 @@ void PaintTitleBar(HDC dc, HWND window, RECT dirty) {
     const RECT divider{dividerX, title.bottom / 2 - dividerHalf, dividerX + std::max(1, UiScale(window, 1)), title.bottom / 2 + dividerHalf};
     SetDCBrushColor(dc, RGB(204, 204, 204));
     FillRect(dc, &divider, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    title.left = UiScale(window, 12);
+    // The app name only; the capture time and status read in the status bar.
+    title.left = UiScale(window, 14);
     title.right = ControlsLeft(window) - UiScale(window, 8);
     if (IsRectEmpty(&title)) return;
-    if (HFONT font = AppFont(UiScale(window, 13), CLEARTYPE_QUALITY)) {
+    if (HFONT font = CreateFontW(-UiScale(window, 13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard")) {
         const auto original = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT);
         SetTextColor(dc, RGB(27, 27, 27));
-        wchar_t text[180]{};
-        GetWindowTextW(window, text, static_cast<int>(std::size(text)));
-        DrawTextW(dc, text, -1, &title, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        DrawTextW(dc, L"DevezCapture", -1, &title, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         SelectObject(dc, original);
         DeleteObject(font);
     }
@@ -344,18 +359,11 @@ constexpr int SavedSize(int size, LONG shortSide) {
 static_assert(ScreenSize(2, 2160) == 4 && ScreenSize(40, 1440) == 53 && ScreenSize(40, 768) == 40 &&
               SavedSize(4, 2160) == 2 && SavedSize(1, 2160) == 1 && SavedSize(53, 1440) == 40);
 
-RECT TabStrip(HWND window) {
-    RECT strip = CaptionRect(window);
-    strip.top = strip.bottom;
-    strip.bottom += UiScale(window, 74);
-    return strip;
-}
-
 // Widths stay fixed up to the full ten tabs so a tab never moves under the pointer as captures arrive.
 RECT TabRect(HWND window, int index) {
     const auto strip = TabStrip(window);
-    const LONG inset = UiScale(window, 6), gap = UiScale(window, 4);
-    const LONG step = std::min<LONG>(UiScale(window, 94) + gap, (strip.right - strip.left - 2 * inset) / static_cast<LONG>(maxTabs));
+    const LONG inset = UiScale(window, 6), gap = UiScale(window, 6);
+    const LONG step = std::min<LONG>(UiScale(window, 108) + gap, (strip.right - strip.left - 2 * inset) / static_cast<LONG>(maxTabs));
     const LONG left = strip.left + inset + index * step;
     return {left, strip.top + inset, left + std::max(1L, step - gap), strip.bottom - inset};
 }
@@ -363,7 +371,7 @@ RECT TabRect(HWND window, int index) {
 // The thumbnail box inside a tab; the time sits below it.
 RECT ThumbBox(HWND window, RECT tab) {
     const LONG pad = UiScale(window, 4);
-    return {tab.left + pad, tab.top + pad, tab.right - pad, tab.top + pad + UiScale(window, 42)};
+    return {tab.left + pad, tab.top + pad, std::max(tab.left + pad, tab.right - pad), tab.top + pad + UiScale(window, 44)};
 }
 
 // HALFTONE reads every source pixel, so shrinking a multi-monitor capture is slow; callers keep the result.
@@ -391,7 +399,7 @@ std::unique_ptr<Image> Shrink(const Image& source, SIZE size) {
 
 // Shrunk once per capture so painting the strip only copies a few small bitmaps.
 std::unique_ptr<Image> MakeThumb(HWND window, const Image& source) {
-    const auto fit = geometry::FitImage(ImageSize(source), {0, 0, UiScale(window, 86), UiScale(window, 42)});
+    const auto fit = geometry::FitImage(ImageSize(source), {0, 0, UiScale(window, 100), UiScale(window, 44)});
     return Shrink(source, {fit.right - fit.left, fit.bottom - fit.top});
 }
 
@@ -403,8 +411,9 @@ int TabAt(HWND window, POINT point) {
     return -1;
 }
 
-constexpr COLORREF stripColor = RGB(243, 243, 243);  // same gray as the title bar so both read as one header
+constexpr COLORREF stripColor = RGB(243, 243, 243);  // the title bar's gray, behind the tabs and the status bar
 RECT Viewport(HWND window);
+RECT Canvas(HWND window);
 
 // The tab a drop would combine the dragged one into: the tab under the pointer, or the shown one over the image.
 int DropTarget(HWND window) {
@@ -419,7 +428,7 @@ int DropTarget(HWND window) {
 void DrawTabFace(HDC dc, HWND window, RECT bounds, int index, COLORREF fill, COLORREF border, HFONT font) {
     if (fill != stripColor || border != fill) FillRounded(dc, bounds, UiScale(window, 6), fill, border);
     const auto box = ThumbBox(window, bounds);
-    if (const auto* thumb = tabs[index].thumb.get()) {
+    if (const auto* thumb = tabs[index].thumb.get(); thumb && !IsRectEmpty(&box)) {
         // Fitted again at paint time so a DPI change after the capture still lands in the box.
         const auto size = ImageSize(*thumb);
         const auto at = geometry::FitImage(size, box);
@@ -429,17 +438,20 @@ void DrawTabFace(HDC dc, HWND window, RECT bounds, int index, COLORREF fill, COL
                       thumb->pixels, &thumb->info, DIB_RGB_COLORS, SRCCOPY);
         RECT edge = at;
         InflateRect(&edge, 1, 1);
-        SetDCBrushColor(dc, RGB(200, 200, 200));
+        SetDCBrushColor(dc, RGB(212, 212, 212));
         FrameRect(dc, &edge, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     }
     const bool active = index == activeTab;
     if (font) SelectObject(dc, font);
     SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, active ? RGB(27, 27, 27) : RGB(92, 92, 92));
-    // Only the time part of "YYYY-MM-DD HH:MM:SS"; the title shows the full date.
+    SetTextColor(dc, RGB(92, 92, 92));  // the blue ring alone marks the shown tab
+    // Only the time part of "YYYY-MM-DD HH:MM:SS"; the status bar shows the full date.
     const wchar_t* time = (active ? capturedAt : tabs[index].capturedAt) + 11;
-    RECT label{bounds.left, box.bottom + UiScale(window, 3), bounds.right, bounds.bottom};
-    DrawTextW(dc, time, -1, &label, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    RECT label{bounds.left, box.bottom, bounds.right, bounds.bottom};
+    RECT measured{};
+    DrawTextW(dc, time, -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    // Narrow windows shrink the tabs; a clipped time reads wrong, so it is left out instead.
+    if (measured.right <= label.right - label.left) DrawTextW(dc, time, -1, &label, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
 }
 
 void PaintTabs(HDC dc, HWND window, RECT dirty) {
@@ -449,13 +461,11 @@ void PaintTabs(HDC dc, HWND window, RECT dirty) {
     const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
     SetDCBrushColor(dc, stripColor);
     FillRect(dc, &part, brush);
-    RECT line{strip.left, strip.bottom - 1, strip.right, strip.bottom};
-    SetDCBrushColor(dc, RGB(220, 220, 220));
+    const RECT line{strip.left, strip.bottom - std::max(1, UiScale(window, 1)), strip.right, strip.bottom};
+    SetDCBrushColor(dc, headerLine);
     FillRect(dc, &line, brush);
-    const LONG fontHeight = UiScale(window, 11);
+    const LONG fontHeight = UiScale(window, 12);
     HFONT regular = AppFont(fontHeight, CLEARTYPE_QUALITY);
-    HFONT bold = CreateFontW(-fontHeight, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard");
     const auto originalFont = regular ? SelectObject(dc, regular) : nullptr;
     const int target = DropTarget(window);
     for (int i = 0; i < static_cast<int>(tabs.size()); ++i) {
@@ -464,7 +474,14 @@ void PaintTabs(HDC dc, HWND window, RECT dirty) {
         // While a tab is dragged, the tab it would join turns pale blue; the dragged one stays as a faded slot.
         const COLORREF fill = i == target ? RGB(229, 241, 251) : active ? RGB(255, 255, 255) : i == hotTab ? RGB(233, 233, 233) : stripColor;
         const COLORREF border = i == target || active ? selectionFrame : fill;
-        DrawTabFace(dc, window, bounds, i, fill, border, active && bold ? bold : regular);
+        auto face = bounds;
+        if (active && i != target) {
+            // A blue card under the tab's own blue border makes the shown tab's ring two pixels thick.
+            FillRounded(dc, bounds, UiScale(window, 6), selectionFrame, selectionFrame);
+            const int ring = std::max(1, UiScale(window, 1));
+            InflateRect(&face, -ring, -ring);
+        }
+        DrawTabFace(dc, window, face, i, fill, border, regular);
         if (tabDragging && i == pressedTab) {
             // Wash the source tab out so the ghost reads as the one being moved.
             PaintBitmap wash;
@@ -479,35 +496,96 @@ void PaintTabs(HDC dc, HWND window, RECT dirty) {
         }
     }
     if (regular) {
-        // Modifier legend at the strip's right end, drawn only where the tabs leave room for it.
-        SelectObject(dc, regular);
-        const auto name = [](UINT key) {
-            for (const auto& [vk, label] : textKeys) if (vk == key) return std::wstring(label);
-            return std::wstring();
-        };
-        const std::wstring lines[] = {L"번호 없는 사각형  " + name(plainBoxModifier) + L"+드래그",
-                                      L"스탬프  " + name(textModifier) + L"+클릭", L"화살표  " + name(arrowModifier) + L"+드래그"};
-        const LONG inset = UiScale(window, 6), gap = UiScale(window, 12);
-        const RECT room{tabs.empty() ? strip.left + gap : TabRect(window, static_cast<int>(tabs.size()) - 1).right + gap,
-                        strip.top + inset, strip.right - gap, strip.bottom - inset};
-        LONG widest = 0;
-        for (const auto& text : lines) {
-            RECT measured{};
-            DrawTextW(dc, text.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-            widest = std::max(widest, measured.right);
-        }
-        if (room.right - room.left >= widest) {
-            SetTextColor(dc, RGB(112, 112, 112));
-            const LONG height = (room.bottom - room.top) / static_cast<LONG>(std::size(lines));
-            for (size_t i = 0; i < std::size(lines); ++i) {
-                RECT row{room.left, room.top + static_cast<LONG>(i) * height, room.right, room.top + static_cast<LONG>(i + 1) * height};
-                DrawTextW(dc, lines[i].c_str(), -1, &row, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
-            }
-        }
         SelectObject(dc, originalFont);
         DeleteObject(regular);
     }
-    if (bold) DeleteObject(bold);
+}
+
+// Width of one legend entry: the tool name, a small gap and the key drawn as a keycap.
+LONG LegendWidth(HDC dc, HFONT name, HFONT key, const std::wstring& label, const wchar_t* keyName, LONG gap, LONG keyPad) {
+    RECT text{}, cap{};
+    SelectObject(dc, name);
+    DrawTextW(dc, label.c_str(), -1, &text, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, key);
+    DrawTextW(dc, keyName, -1, &cap, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    return text.right + gap + cap.right + 2 * keyPad;
+}
+
+// Bottom bar: the title (capture time and the latest status), the image size and zoom, and the modifier legend.
+void PaintStatusBar(HDC dc, HWND window, RECT dirty) {
+    const auto bar = StatusRect(window);
+    RECT part{};
+    if (!IntersectRect(&part, &bar, &dirty)) return;
+    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc, stripColor);
+    FillRect(dc, &part, brush);
+    const RECT line{bar.left, bar.top, bar.right, bar.top + std::max(1, UiScale(window, 1))};
+    SetDCBrushColor(dc, headerLine);
+    FillRect(dc, &line, brush);
+    HFONT regular = AppFont(UiScale(window, 12), CLEARTYPE_QUALITY);
+    HFONT bold = CreateFontW(-UiScale(window, 11), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                             CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard");
+    if (!regular || !bold) {
+        if (regular) DeleteObject(regular);
+        if (bold) DeleteObject(bold);
+        return;
+    }
+    const auto originalFont = SelectObject(dc, regular);
+    SetBkMode(dc, TRANSPARENT);
+    const LONG margin = UiScale(window, 14), nameGap = UiScale(window, 5), keyPad = UiScale(window, 5);
+    const auto name = [](UINT key) {
+        for (const auto& [vk, label] : textKeys) if (vk == key) return label;
+        return L"";
+    };
+    const std::pair<std::wstring, const wchar_t*> legend[] = {
+        {L"번호 없는 사각형", name(plainBoxModifier)}, {L"스탬프", name(textModifier)}, {L"화살표", name(arrowModifier)}};
+    LONG legendWidth = margin * static_cast<LONG>(std::size(legend) - 1);
+    for (const auto& [label, key] : legend) legendWidth += LegendWidth(dc, regular, bold, label, key, nameGap, keyPad);
+    RECT left{bar.left + margin, bar.top, bar.right - margin, bar.bottom};
+    // The legend gives way to the title on a narrow window, since the title carries copy and save results.
+    if (left.right - left.left >= legendWidth + UiScale(window, 240)) {
+        LONG x = left.right - legendWidth;
+        left.right = x - margin;
+        const LONG capHeight = UiScale(window, 18), capTop = (bar.top + bar.bottom - capHeight) / 2;
+        for (const auto& [label, key] : legend) {
+            const LONG width = LegendWidth(dc, regular, bold, label, key, nameGap, keyPad);
+            RECT text{x, bar.top, x + width, bar.bottom};
+            SelectObject(dc, regular);
+            SetTextColor(dc, RGB(92, 92, 92));
+            DrawTextW(dc, label.c_str(), -1, &text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            RECT cap{};
+            SelectObject(dc, bold);
+            DrawTextW(dc, key, -1, &cap, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            cap = {x + width - cap.right - 2 * keyPad, capTop, x + width, capTop + capHeight};
+            // A darker copy one pixel lower gives the keycap its thicker bottom edge.
+            RECT base = cap;
+            OffsetRect(&base, 0, std::max(1, UiScale(window, 1)));
+            FillRounded(dc, base, UiScale(window, 4), RGB(196, 196, 196), RGB(196, 196, 196));
+            FillRounded(dc, cap, UiScale(window, 4), RGB(255, 255, 255), RGB(212, 212, 212));
+            SetTextColor(dc, RGB(27, 27, 27));
+            DrawTextW(dc, key, -1, &cap, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+            x += width + margin;
+        }
+    }
+    wchar_t title[180]{};
+    GetWindowTextW(window, title, static_cast<int>(std::size(title)));
+    SelectObject(dc, regular);
+    SetTextColor(dc, RGB(27, 27, 27));
+    RECT measured{};
+    DrawTextW(dc, title, -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(dc, title, -1, &left, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    left.left += measured.right + margin * 2;
+    if (latest && left.left < left.right) {
+        const auto image = ImageSize(*latest);
+        const auto canvas = Canvas(window);
+        const std::wstring size = std::to_wstring(image.cx) + L" × " + std::to_wstring(image.cy) + L"    " +
+                                  std::to_wstring(MulDiv(canvas.right - canvas.left, 100, image.cx)) + L"%";
+        SetTextColor(dc, RGB(107, 107, 107));
+        DrawTextW(dc, size.c_str(), -1, &left, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+    SelectObject(dc, originalFont);
+    DeleteObject(regular);
+    DeleteObject(bold);
 }
 
 void SetHotTab(HWND window, int index) {
@@ -522,6 +600,7 @@ RECT Viewport(HWND window) {
     RECT client{};
     GetClientRect(window, &client);
     client.top = std::min(client.bottom, TabStrip(window).bottom);
+    client.bottom = std::max(client.top, StatusRect(window).top);
     return client;
 }
 
@@ -1262,7 +1341,7 @@ int HitNote(POINT point, Tool tool = Tool::None, LONG slop = 0) {
 int NoteAt(POINT point) {
     const auto canvas = Canvas(preview);
     const auto viewport = Viewport(preview);
-    // A zoomed image runs under the tab strip, where clicks pick tabs.
+    // A zoomed image runs under the tab strip and status bar, where clicks do not reach it.
     if (!PtInRect(&canvas, point) || !PtInRect(&viewport, point)) return -1;
     const auto source = ImageSize(*latest);
     // A band around each note makes thin strokes easy to grab.
@@ -1290,7 +1369,8 @@ constexpr RECT HandleRect(RECT frame, int handle, LONG half) {
 
 int HandleAt(POINT point) {
     const auto canvas = Canvas(preview);
-    if (selected < 0 || editor || IsRectEmpty(&canvas)) return -1;
+    const auto viewport = Viewport(preview);  // a zoomed note's handle may sit under the tab strip or status bar
+    if (selected < 0 || editor || IsRectEmpty(&canvas) || !PtInRect(&viewport, point)) return -1;
     const auto frame = SelectionFrame(canvas);
     for (int i = 0; i < static_cast<int>(handleSides.size()); ++i) {
         const auto grab = HandleRect(frame, i, UiScale(preview, 5));
@@ -1452,13 +1532,25 @@ void PaintPreview(HDC dc, HWND window, RECT dirty) {
     FillRect(dc, &dirty, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     PaintTitleBar(dc, window, dirty);
     PaintTabs(dc, window, dirty);
+    PaintStatusBar(dc, window, dirty);
     const auto canvas = Canvas(window);
     if (IsRectEmpty(&canvas)) return;
     const auto size = ImageSize(*latest);
-    // A zoomed image is larger than the viewport and must not paint over the title bar.
+    // A zoomed image is larger than the viewport and must not paint over the header or status bar.
     const int state = SaveDC(dc);
     const auto viewport = Viewport(window);
     IntersectClipRect(dc, viewport.left, viewport.top, viewport.right, viewport.bottom);
+    // A soft shadow falling slightly down lifts the capture off the gray, so a light capture keeps its edge.
+    const int depth = UiScale(window, 8);
+    for (int ring = depth; ring > 0; --ring) {
+        const int inner = depth - ring + 1;  // 1 at the outer ring, depth next to the image
+        const int shade = GetRValue(emptyArea) * (1000 - 120 * inner * inner / (depth * depth)) / 1000;
+        RECT halo = canvas;
+        InflateRect(&halo, ring, ring);
+        OffsetRect(&halo, 0, UiScale(window, 2));
+        SetDCBrushColor(dc, RGB(shade, shade, shade));
+        FillRect(dc, &halo, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    }
     const auto* shrunk = FittedImage(window);
     const auto& source = shrunk ? *shrunk : *latest;
     const auto from = ImageSize(source);
@@ -1467,11 +1559,6 @@ void PaintPreview(HDC dc, HWND window, RECT dirty) {
     SetBrushOrgEx(dc, 0, 0, nullptr);
     StretchDIBits(dc, canvas.left, canvas.top, canvas.right - canvas.left, canvas.bottom - canvas.top,
                   0, 0, from.cx, from.cy, source.pixels, &source.info, DIB_RGB_COLORS, SRCCOPY);
-    // A light capture would otherwise blend into the gray empty area.
-    RECT edge = canvas;
-    InflateRect(&edge, 1, 1);
-    SetDCBrushColor(dc, imageBorder);
-    FrameRect(dc, &edge, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     for (size_t i = 0; i < annotations.size(); ++i) {
         if (!editor || i != static_cast<size_t>(selected)) DrawAnnotation(dc, annotations[i], canvas, size);
     }
@@ -1541,8 +1628,7 @@ void DrawTabGhost(HDC dc, HWND window) {
     RECT shadow = card;
     OffsetRect(&shadow, lift, lift);
     FillRounded(ghost.dc, shadow, UiScale(window, 6), RGB(190, 190, 190), RGB(190, 190, 190));
-    HFONT font = CreateFontW(-UiScale(window, 11), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard");
+    HFONT font = AppFont(UiScale(window, 12), CLEARTYPE_QUALITY);  // same as the strip's tabs
     const auto original = font ? SelectObject(ghost.dc, font) : nullptr;
     DrawTabFace(ghost.dc, window, card, pressedTab, RGB(255, 255, 255), selectionFrame, font);
     if (font) {
@@ -1685,7 +1771,7 @@ void ShowTabMenu(HWND window, POINT point, int tab) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, close, L"닫기");
     ClientToScreen(window, &point);
-    const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr);
+    const UINT command = TrackAppMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point, window);
     DestroyMenu(menu);
     // Closing another tab leaves the shown one; save and copy act on the shown image, so they switch first.
     if (command == close && tab != activeTab) {
@@ -1733,7 +1819,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         DefWindowProcW(window, message, wParam, lParam);
         auto& limits = *reinterpret_cast<MINMAXINFO*>(lParam);
         limits.ptMinTrackSize.x = std::max<LONG>(limits.ptMinTrackSize.x, UiScale(window, 230));
-        limits.ptMinTrackSize.y = std::max<LONG>(limits.ptMinTrackSize.y, UiScale(window, 120));
+        limits.ptMinTrackSize.y = std::max<LONG>(limits.ptMinTrackSize.y, UiScale(window, 200));  // header and status bar plus some image
         return 0;
     }
     case WM_NCHITTEST: {
@@ -1754,8 +1840,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     }
     case WM_SETTEXT: {
         const auto result = DefWindowProcW(window, message, wParam, lParam);
-        const auto title = CaptionRect(window);
-        InvalidateRect(window, &title, FALSE);
+        const auto status = StatusRect(window);  // the title is drawn in the status bar
+        InvalidateRect(window, &status, FALSE);
         return result;
     }
     case WM_DRAWITEM: {
@@ -1833,6 +1919,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             }
             return 0;
         }
+        // The status bar only shows; a zoomed image under it must not take stamps or boxes.
+        if (const auto viewport = Viewport(window); !PtInRect(&viewport, point)) return 0;
         FinishEditor(true);
         const auto canvas = Canvas(window);
         if (GetKeyState(static_cast<int>(textModifier)) < 0) {
@@ -2263,6 +2351,8 @@ void SetUpdateAvailable(bool available) {
     InvalidateRect(preview, &title, FALSE);
 }
 
+COLORREF AnnotationColor() { return noteColor; }
+
 void ChooseAnnotationColor(HWND owner) {
     static COLORREF custom[16]{};
     CHOOSECOLORW dialog{};
@@ -2271,9 +2361,12 @@ void ChooseAnnotationColor(HWND owner) {
     dialog.rgbResult = noteColor;
     dialog.lpCustColors = custom;
     dialog.Flags = CC_RGBINIT | CC_FULLOPEN;
-    if (!ChooseColorW(&dialog)) return;
-    noteColor = dialog.rgbResult;
-    const DWORD value = dialog.rgbResult;
+    if (ChooseColorW(&dialog)) SetAnnotationColor(dialog.rgbResult);
+}
+
+void SetAnnotationColor(COLORREF color) {
+    noteColor = color;
+    const DWORD value = color;
     RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, colorKey, REG_DWORD, &value, sizeof(value));
     if (preview) InvalidateRect(preview, nullptr, FALSE);
     if (editor) InvalidateRect(editor, nullptr, TRUE);
@@ -2309,7 +2402,7 @@ void SetTextKey(UINT key) {
     textModifier = key;
     const DWORD value = key;
     RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, textModifierKey, REG_DWORD, &value, sizeof(value));
-    if (preview) InvalidateRect(preview, nullptr, FALSE);  // the tab strip lists the keys
+    if (preview) InvalidateRect(preview, nullptr, FALSE);  // the status bar lists the keys
 }
 
 UINT PlainBoxKey() { return plainBoxModifier; }

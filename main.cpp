@@ -1,19 +1,23 @@
 #include "preview.h"
 #include "hotkeys.h"
+#include "recorder.h"
 #include "drag_outline.h"
 #include "geometry.h"
 #include "ui_graphics.h"
 #include "resource.h"
+#include "toast.h"
 #include "update.h"
 #include "version.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <future>
 #include <shellapi.h>
 #include <thread>
+#include <vector>
 #include <windowsx.h>
 
 namespace {
@@ -27,16 +31,14 @@ constexpr int escapeHotkey = VK_ESCAPE;  // capture chords always carry a modifi
 constexpr UINT quitCommand = 4;
 constexpr UINT settingsCommand = 5;
 constexpr UINT helpCommand = 6;
-constexpr UINT colorCommand = 7;
 constexpr UINT previewCommand = 8;
-constexpr UINT maskCommand = 10;
 constexpr UINT updateCommand = 14;
-constexpr UINT autoSaveCommand = 15;
-constexpr UINT autoStartCommand = 16;
+constexpr UINT stopRecordCommand = 17;
 constexpr wchar_t runKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr wchar_t runValue[] = L"Devez Capture";
 constexpr UINT updateChecked = WM_APP + 6;
 constexpr UINT updateInstalled = WM_APP + 7;
+constexpr UINT recordingEnded = WM_APP + 8;
 constexpr UINT_PTR updateTimer = 1;
 constexpr COLORREF selectionClear = RGB(255, 0, 255);
 constexpr LONG selectionStroke = 2;
@@ -45,8 +47,9 @@ constexpr wchar_t startupKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\
 constexpr wchar_t startupName[] = L"DevezCapture";
 constexpr wchar_t installKey[] = L"Software\\Devez Capture";
 constexpr wchar_t startupRegistered[] = L"StartupRegistered";
+constexpr wchar_t recordClipboard[] = L"RecordToClipboard";  // 1: a finished recording goes to the clipboard, not a save dialog
 
-enum class Mode { Screen = 1, Area, Window };
+enum class Mode { Screen = 1, Area, Window, Record };  // Record selects an area like Area
 
 HINSTANCE instance;
 HWND host;
@@ -124,18 +127,23 @@ bool RegisterStartup() {
     return true;
 }
 
-void Notify(const wchar_t* message, DWORD flags = NIIF_WARNING) {
-    auto icon = TrayIcon();
-    icon.uFlags = NIF_INFO;
-    icon.dwInfoFlags = flags;
-    wcscpy_s(icon.szInfoTitle, appName);
-    wcscpy_s(icon.szInfo, message);
-    Shell_NotifyIconW(NIM_MODIFY, &icon);
+void Notify(const wchar_t* message, bool failed = true) {
+    ShowToast(message, failed);
 }
 
-// The preview stays on screen but out of screen copies; cloaking it showed the window behind it (a browser) for a moment.
+// Not hidden: hiding the active preview hands activation to the window below and raises it.
+void CloakPreview(BOOL cloak) {
+    if (preview) DwmSetWindowAttribute(preview, DWMWA_CLOAK, &cloak, sizeof(cloak));
+}
+
+// Out of screen copies only; cloaking it before the dim shows would uncover the window behind it undimmed.
 void HidePreviewFromCapture(bool hide) {
-    if (preview) SetWindowDisplayAffinity(preview, hide ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+    if (!preview || (hide && !IsWindowVisible(preview))) return;  // a preview closed with X has nothing to hide
+    if (!hide) CloakPreview(FALSE);
+    SetWindowDisplayAffinity(preview, hide ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+    // The exclusion leaves the DWM shadow and edge in screen copies: an empty window outline on the frozen screen.
+    const DWMNCRENDERINGPOLICY frame = hide ? DWMNCRP_DISABLED : DWMNCRP_USEWINDOWSTYLE;
+    DwmSetWindowAttribute(preview, DWMWA_NCRENDERING_POLICY, &frame, sizeof(frame));
 }
 
 // The frozen screen lacks the preview, so fading it out would show the old screen over the new preview.
@@ -152,13 +160,13 @@ void RestorePreview() {
 void ShowResult(std::unique_ptr<Image> image, POINT anchor) {
     if (!image) {
         RestorePreview();
-        Notify(L"선택한 화면을 캡처할 수 없습니다.");
+        Notify(L"캡처하지 못했습니다");
         return;
     }
 
     if (!PresentPreview(std::move(image), anchor, instance)) {
         RestorePreview();
-        Notify(L"미리보기 창을 열 수 없습니다.");
+        Notify(L"미리보기를 열지 못했습니다");
     } else HidePreviewFromCapture(false);
 }
 
@@ -302,6 +310,9 @@ BOOL CALLBACK FindTarget(HWND window, LPARAM parameter) {
     if (!GetWindowRect(window, &bounds) || !PtInRect(&bounds, target.point)) return TRUE;
     constexpr LONG_PTR transparentLayer = WS_EX_LAYERED | WS_EX_TRANSPARENT;
     if ((GetWindowLongPtrW(window, GWL_EXSTYLE) & transparentLayer) == transparentLayer) return TRUE;
+    // Missing from the frozen screen (toasts), so picking one would cut out whatever lies under it.
+    DWORD affinity = 0;
+    if (GetWindowDisplayAffinity(window, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE) return TRUE;
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return TRUE;
     RECT frame{};
@@ -374,7 +385,7 @@ void ShowSelection(HWND window, RECT next) {
     GetClientRect(window, &client);
     IntersectRect(&next, &next, &client);
     if (EqualRect(&outline, &next)) return;
-    const bool area = selectionMode == Mode::Area;
+    const bool area = selectionMode != Mode::Window;
     // Window mode cannot cut a hole in the selector (holes pass clicks through), so a click-through shade dims instead.
     if (!paintSelection && ((area && !SetWindowCutout(window, client, next)) ||
         (!area && !selectionShade.Move(window, next, 0, DragGuide::Shade)) ||
@@ -408,7 +419,7 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         HDC dc = BeginPaint(window, &paint);
         FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
         if (paintSelection && !IsRectEmpty(&outline)) {
-            const bool area = selectionMode == Mode::Area;
+            const bool area = selectionMode != Mode::Window;
             if (area) {
                 SetDCBrushColor(dc, selectionClear);
                 FillRect(dc, &outline, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
@@ -435,7 +446,7 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         }
         break;
     case WM_LBUTTONDOWN:
-        if (selectionMode == Mode::Area) {
+        if (selectionMode != Mode::Window) {
             dragStart = {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
             dragging = true;
             SetCapture(window);
@@ -464,6 +475,15 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
             CloseSelector();
         } else if (dragging) {
             const auto bounds = geometry::DesktopSelection(selectionDesktop, dragStart, local);
+            if (selectionMode == Mode::Record) {
+                dragging = false;
+                ReleaseCapture();
+                CloseSelector();
+                RestorePreview();
+                DwmFlush();  // the frozen screen is gone before the first frame
+                if (!IsRectEmpty(&bounds) && !StartRecording(bounds, AnnotationColor(), host, recordingEnded)) Notify(L"녹화를 시작하지 못했습니다");
+                return 0;
+            }
             auto image = IsRectEmpty(&bounds) ? nullptr : CropBackdrop(bounds);
             dragging = false;
             ReleaseCapture();
@@ -486,9 +506,10 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         if (window == selector) {
             // A capture cancelled with Esc or right-click leaves the preview closed instead of bringing it back.
             // Hidden before the frozen screen goes, which would otherwise uncover it for a moment.
+            // Undone while still shown under the frozen screen: hiding it cloaked and excluded left its shadow on screen.
+            HidePreviewFromCapture(false);
             if (preview) ShowWindow(preview, SW_HIDE);
             CloseSelector();
-            HidePreviewFromCapture(false);
         }
         return 0;
     case WM_CAPTURECHANGED:
@@ -532,7 +553,7 @@ void BeginCapture(Mode mode) {
     if (!selector || !SetLayeredWindowAttributes(selector, selectionClear, 84, LWA_ALPHA | LWA_COLORKEY)) {
         CloseSelector();
         RestorePreview();
-        Notify(L"캡처 선택 창을 열 수 없습니다.");
+        Notify(L"캡처를 시작하지 못했습니다");
         return;
     }
     // Without this the shell takes the monitor-covering selector for a fullscreen app and drops the taskbars
@@ -543,6 +564,8 @@ void BeginCapture(Mode mode) {
     SetWindowDisplayAffinity(selector, WDA_EXCLUDEFROMCAPTURE);
     ShowWindow(selector, SW_SHOWNA);
     UpdateWindow(selector);
+    // Gone with the dim, as on the frozen screen, instead of waiting out the desktop copy.
+    if (previewWasVisible) CloakPreview(TRUE);
     DwmFlush();
     backdrop = CaptureDesktop(desktop);
     if (backdrop) {
@@ -553,7 +576,7 @@ void BeginCapture(Mode mode) {
     if (!frozenView) {
         CloseSelector();
         RestorePreview();
-        Notify(L"화면을 캡처할 수 없습니다.");
+        Notify(L"캡처하지 못했습니다");
         return;
     }
     SetPropW(frozenView, L"NonRudeHWND", reinterpret_cast<HANDLE>(TRUE));
@@ -586,6 +609,30 @@ void BeginCapture(Mode mode) {
     }
 }
 
+bool RecordToClipboard() {
+    DWORD value = 0, bytes = sizeof(value);
+    return RegGetValueW(HKEY_CURRENT_USER, installKey, recordClipboard, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
+           value == 1;
+}
+
+void FinishRecording() {
+    if (!Recording()) return;
+    auto recorded = StopRecording();
+    if (recorded.empty()) {
+        Notify(L"동영상을 만들지 못했습니다");
+        return;
+    }
+    if (RecordToClipboard()) {
+        if (CopyVideoToClipboard(host, recorded)) Notify(L"동영상을 클립보드에 복사했습니다", false);
+        else Notify((L"동영상을 복사하지 못했습니다. 파일: " + recorded).c_str());
+        return;
+    }
+    SetForegroundWindow(host);  // the save dialog would otherwise open behind the app being recorded
+    const HRESULT result = SaveVideoAs(host, recorded);
+    if (FAILED(result) && result != HRESULT_FROM_WIN32(ERROR_CANCELLED))
+        Notify((L"동영상을 저장하지 못했습니다. 파일: " + recorded).c_str());
+}
+
 INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
     if (message == WM_INITDIALOG) {
         std::wstring textKey = L"Alt", plainKey = L"Ctrl", arrowKey = L"Shift";
@@ -600,13 +647,15 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
                             L"  • 주석을 그리고·옮기고·지우고·되돌릴 때마다 클립보드가 결과 이미지로 바로 교체됩니다.\r\n"
                             L"  • 탭을 바꾸면 그 탭의 이미지로 교체됩니다.\r\n"
                             L"\r\n■ 캡처\r\n";
-        for (int mode = 1; mode <= static_cast<int>(Mode::Window); ++mode) {
+        for (int mode = 1; mode <= static_cast<int>(Mode::Record); ++mode) {
             auto label = CaptureMenuLabel(mode);
             if (const auto tab = label.find(L'\t'); tab != std::wstring::npos) label.replace(tab, 1, L": ");
             help += L"  • " + label + L"\r\n";
         }
         help += L"  • 영역: 드래그해서 범위를 고릅니다.\r\n"
                 L"  • 창: 강조된 창을 클릭합니다.\r\n"
+                L"  • 녹화: 영역을 드래그하면 시작하고, 녹화 중지 버튼이나 같은 단축키로 멈춥니다.\r\n"
+                L"     멈춘 뒤 MP4 파일로 저장할지 클립보드에 복사할지는 환경설정에서 고릅니다.\r\n"
                 L"  • Esc: 취소\r\n"
                 L"\r\n■ 주석\r\n"
                 L"  • 왼쪽 드래그: 사각형    오른쪽 클릭·드래그: 텍스트\r\n"
@@ -624,7 +673,7 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
                 L"  • 탭 오른쪽 클릭: 저장·복사·닫기\r\n"
                 L"\r\n■ 개인정보 자동 가림\r\n"
                 L"  • 주민·외국인등록번호, 전화번호, 이메일, 카드·여권·운전면허번호를 검게 가립니다.\r\n"
-                L"  • 잘못 가린 곳은 Ctrl+Z나 Delete로 지웁니다. 트레이에서 끌 수 있습니다.";
+                L"  • 잘못 가린 곳은 Ctrl+Z나 Delete로 지웁니다. 환경설정에서 끌 수 있습니다.";
         SetDlgItemTextW(dialog, IDC_HELP_TEXT, help.c_str());
         SetFocus(GetDlgItem(dialog, IDOK));  // default focus on the edit selects all its text
         return FALSE;
@@ -653,53 +702,618 @@ bool SetAutoStart(bool enable) {
                            static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
 }
 
+void CheckUpdateNow() {
+    if (pendingUpdate) StartUpdate(host);
+    else {
+        manualCheck = true;
+        CheckForUpdate(host, updateChecked);
+    }
+}
+
+// Settings dialog in the Windows 11 Settings layout (side menu, pages of cards) with eghisON's colors and rounded fields.
+constexpr COLORREF pageColor = RGB(248, 250, 252), cardColor = RGB(255, 255, 255), cardEdge = RGB(226, 232, 240);
+constexpr COLORREF inkColor = RGB(15, 23, 42), noteColor = RGB(71, 85, 105), accentColor = RGB(37, 99, 235);
+constexpr COLORREF softColor = RGB(241, 245, 249), accentSoft = RGB(219, 234, 254), fieldEdge = RGB(203, 213, 225);
+constexpr COLORREF focusRing = RGB(128, 166, 244);
+constexpr std::array palette{RGB(255, 0, 0), RGB(255, 122, 0), RGB(245, 196, 0), RGB(33, 163, 91),
+                             RGB(30, 136, 229), RGB(123, 77, 255), RGB(233, 30, 140), RGB(17, 17, 17)};
+constexpr std::array paletteNames{L"빨강", L"주황", L"노랑", L"초록", L"파랑", L"보라", L"분홍", L"검정"};
+constexpr std::array pageNames{L"일반", L"주석", L"녹화", L"단축키", L"정보"};
+constexpr std::array pageIcons{L'\xE713', L'\xE70F', L'\xE714', L'\xE765', L'\xE946'};  // Segoe MDL2 Assets glyphs
+constexpr wchar_t hotkeyHint[] = L"키를 클릭한 뒤 새 키 조합을 누르면 바로 적용됩니다.";
+struct SettingRow {
+    int page;
+    wchar_t icon;
+    const wchar_t* title;
+    const wchar_t* note;
+    int control;
+    int width, height;  // the control's, at 96 DPI; a combo box's height includes its list
+};
+constexpr SettingRow settingRows[] = {
+    {0, L'\xE7E8', L"Windows 시작 시 자동 실행", L"로그인하면 알림 영역에서 대기합니다.", IDC_SET_AUTOSTART, 88, 28},
+    {0, L'\xE8B7', L"이미지 바로 저장", L"캡처마다 PNG로 폴더에 저장합니다.", IDC_SET_AUTOSAVE, 88, 28},
+    {1, L'\xE790', L"주석 색상", L"사각형, 화살표, 스탬프, 녹화 테두리 색", IDC_SET_COLOR, 110, 32},
+    {1, L'\xEA18', L"개인정보 자동 가림", L"주민등록번호, 전화번호 등을 검게 가립니다.", IDC_SET_MASK, 88, 28},
+    {1, L'\xE70F', L"스탬프 키", L"누른 채 클릭하면 번호 스탬프", IDC_STAMP_KEY, 120, 160},
+    {1, L'\xE70F', L"번호 빼기 키", L"누른 채 드래그하면 번호 없는 사각형", IDC_PLAIN_BOX_KEY, 120, 160},
+    {1, L'\xE70F', L"화살표 키", L"누른 채 드래그하면 화살표", IDC_ARROW_KEY, 120, 160},
+    {2, L'\xE714', L"녹화 후", L"멈춘 녹화를 넘기는 방법", IDC_SET_RECORD, 150, 160},
+    {3, L'\xE740', L"전체 화면", L"화면 전체를 캡처합니다.", IDC_HOTKEY_FIRST, 190, 32},
+    {3, L'\xE7A8', L"드래그 영역", L"드래그한 영역을 캡처합니다.", IDC_HOTKEY_FIRST + 1, 190, 32},
+    {3, L'\xE8A7', L"클릭한 창", L"클릭한 창을 캡처합니다.", IDC_HOTKEY_FIRST + 2, 190, 32},
+    {3, L'\xE714', L"영역 녹화", L"같은 키를 다시 누르면 멈춥니다.", IDC_HOTKEY_FIRST + 3, 190, 32},
+    {4, L'\xE946', L"Devez Capture v" APP_VERSION, L"새 버전이 있는지 확인합니다.", IDC_SET_UPDATE, 120, 32},
+};
+struct ModifierField {
+    int id;
+    UINT (*get)();
+    void (*set)(UINT);
+};
+constexpr ModifierField modifierFields[] = {{IDC_STAMP_KEY, TextKey, SetTextKey},
+                                            {IDC_PLAIN_BOX_KEY, PlainBoxKey, SetPlainBoxKey},
+                                            {IDC_ARROW_KEY, ArrowKey, SetArrowKey}};
+int settingsPage;  // reopens on the page last shown
+std::vector<std::pair<RECT, wchar_t>> settingCards;  // the shown page's cards and their icons
+HFONT textFont, noteFont, titleFont, iconFont, chevronFont;
+bool hotkeyError;
+HWND hotField;  // the combo box or hotkey field under the pointer
+
+bool IsSwitch(int id) { return id == IDC_SET_AUTOSTART || id == IDC_SET_AUTOSAVE || id == IDC_SET_MASK; }
+bool IsCombo(int id) { return id == IDC_SET_RECORD || (id >= IDC_STAMP_KEY && id <= IDC_ARROW_KEY); }
+bool IsHotkeyField(int id) { return id >= IDC_HOTKEY_FIRST && id < IDC_HOTKEY_FIRST + 4; }
+
+int TextKeyIndex(UINT key) {
+    for (size_t i = 0; i < textKeys.size(); ++i) if (textKeys[i].first == key) return static_cast<int>(i);
+    return 0;
+}
+
+void SyncPalette(HWND dialog) {
+    for (size_t i = 0; i < palette.size(); ++i) CheckDlgButton(dialog, IDC_SET_PALETTE + static_cast<int>(i), palette[i] == AnnotationColor());
+}
+
+// (Re)creates the fonts for the dialog's DPI and hands them to every control.
+void ApplySettingsFonts(HWND dialog) {
+    const UINT dpi = GetDpiForWindow(dialog);
+    for (HFONT font : {textFont, noteFont, titleFont, iconFont, chevronFont}) if (font) DeleteObject(font);
+    textFont = AppFont(geometry::UiPixels(14, dpi), CLEARTYPE_QUALITY);
+    noteFont = AppFont(geometry::UiPixels(13, dpi), CLEARTYPE_QUALITY);
+    titleFont = AppFont(geometry::UiPixels(26, dpi), CLEARTYPE_QUALITY);
+    const auto glyphs = [dpi](int size) {
+        return CreateFontW(-geometry::UiPixels(size, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe MDL2 Assets");
+    };
+    iconFont = glyphs(16);
+    chevronFont = glyphs(10);
+    for (HWND child = GetWindow(dialog, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
+        const int id = GetDlgCtrlID(child);
+        const HFONT font = id == IDC_SET_TITLE ? titleFont : id >= IDC_SET_LABEL && (id - IDC_SET_LABEL) % 2 ? noteFont : textFont;
+        SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
+        if (IsCombo(id)) {  // after WM_SETFONT, which resets them: a 32 px field and roomier list rows
+            SendMessageW(child, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), geometry::UiPixels(26, dpi));
+            SendMessageW(child, CB_SETITEMHEIGHT, 0, geometry::UiPixels(28, dpi));
+        }
+    }
+}
+
+// Places the side menu and the shown page's cards, hiding the other pages' controls.
+void LayoutSettings(HWND dialog) {
+    const UINT dpi = GetDpiForWindow(dialog);
+    const auto px = [dpi](int value) { return geometry::UiPixels(value, dpi); };
+    RECT client{};
+    GetClientRect(dialog, &client);
+    SendMessageW(dialog, WM_SETREDRAW, FALSE, 0);  // one repaint at the end instead of one per moved control
+    const auto place = [dialog](int id, int x, int y, int width, int height, bool show) {
+        SetWindowPos(GetDlgItem(dialog, id), nullptr, x, y, width, height,
+                     SWP_NOZORDER | SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+    };
+    for (int i = 0; i < static_cast<int>(pageNames.size()); ++i) place(IDC_SET_PAGE + i, px(8), px(12) + i * px(38), px(172), px(36), true);
+    const int left = px(196), right = client.right - px(24);
+    place(IDC_SET_TITLE, left, px(10), right - left, px(40), true);
+    settingCards.clear();
+    int top = px(62);
+    for (int n = 0; n < static_cast<int>(std::size(settingRows)); ++n) {
+        const auto& row = settingRows[n];
+        const bool show = row.page == settingsPage;
+        const RECT card{left, top, right, top + px(68) + (row.control == IDC_SET_COLOR ? px(40) : 0)};
+        const bool combo = row.height > 100;
+        const int width = px(row.width), height = px(row.height), controlTop = top + (px(68) - (combo ? px(32) : height)) / 2;
+        const int textLeft = left + px(56), textRight = card.right - px(32) - width;
+        place(IDC_SET_LABEL + 2 * n, textLeft, top + px(13), textRight - textLeft, px(22), show);
+        place(IDC_SET_LABEL + 2 * n + 1, textLeft, top + px(36), textRight - textLeft, px(20), show);
+        place(row.control, card.right - px(16) - width, controlTop, width, height, show);
+        if (row.control == IDC_SET_COLOR) {
+            for (int i = 0; i < static_cast<int>(palette.size()); ++i) place(IDC_SET_PALETTE + i, textLeft + i * px(36), top + px(66), px(30), px(30), show);
+        }
+        if (!show) continue;
+        settingCards.emplace_back(card, row.icon);
+        top = card.bottom + px(4);
+    }
+    place(IDC_HOTKEY_ERROR, left + px(4), top + px(8), right - left, px(40), settingsPage == 3);
+    SendMessageW(dialog, WM_SETREDRAW, TRUE, 0);
+    // Painted now, not on the next idle moment, so the old page's labels never show over the new cards.
+    RedrawWindow(dialog, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
+void ShowSettingsPage(HWND dialog, int page) {
+    settingsPage = page;
+    CheckRadioButton(dialog, IDC_SET_PAGE, IDC_SET_PAGE + static_cast<int>(pageNames.size()) - 1, IDC_SET_PAGE + page);
+    SetDlgItemTextW(dialog, IDC_SET_TITLE, pageNames[page]);
+    LayoutSettings(dialog);
+}
+
+void PaintSettings(HWND dialog, HDC dc) {
+    const UINT dpi = GetDpiForWindow(dialog);
+    RECT client{};
+    GetClientRect(dialog, &client);
+    SetDCBrushColor(dc, pageColor);
+    FillRect(dc, &client, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    const auto old = SelectObject(dc, iconFont);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, inkColor);
+    for (auto [card, icon] : settingCards) {
+        FillRounded(dc, card, geometry::UiPixels(6, dpi), cardColor, cardEdge);
+        RECT glyph{card.left + geometry::UiPixels(16, dpi), card.top, card.left + geometry::UiPixels(40, dpi), card.top + geometry::UiPixels(68, dpi)};
+        DrawTextW(dc, &icon, 1, &glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(dc, old);
+}
+
+// Menu items, color swatches, switches and push buttons stay real buttons underneath, so the keyboard and screen
+// readers still see their state; only their look is drawn here. Keyboard focus shows as a blue edge, not dots.
+void DrawSettingsButton(HWND dialog, const NMCUSTOMDRAW& draw) {
+    const UINT dpi = GetDpiForWindow(dialog);
+    const auto px = [dpi](int value) { return geometry::UiPixels(value, dpi); };
+    const HDC dc = draw.hdc;
+    RECT box = draw.rc;
+    const int id = static_cast<int>(draw.hdr.idFrom);
+    const bool checked = Button_GetCheck(draw.hdr.hwndFrom) == BST_CHECKED, hot = draw.uItemState & CDIS_HOT;
+    const bool focus = (draw.uItemState & CDIS_FOCUS) && !(SendMessageW(draw.hdr.hwndFrom, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS);
+    const bool menu = id >= IDC_SET_PAGE && id < IDC_SET_PAGE + static_cast<int>(pageNames.size());
+    SetDCBrushColor(dc, menu ? pageColor : cardColor);
+    FillRect(dc, &box, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, inkColor);
+    const auto old = SelectObject(dc, textFont);
+    if (id == IDC_SET_COLOR || id == IDC_SET_UPDATE) {
+        const COLORREF fill = (draw.uItemState & CDIS_SELECTED) ? cardEdge : hot ? softColor : cardColor;
+        FillRounded(dc, box, px(8), fill, focus ? accentColor : fieldEdge);
+        wchar_t text[32]{};
+        GetWindowTextW(draw.hdr.hwndFrom, text, 32);
+        DrawTextW(dc, text, -1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else if (menu) {
+        if (checked || hot || focus) {
+            const COLORREF fill = checked ? accentSoft : hot ? softColor : pageColor;
+            FillRounded(dc, box, px(6), fill, focus && !checked ? accentColor : fill);  // the chosen page shows itself
+        }
+        if (checked) FillRounded(dc, {box.left, box.top + px(10), box.left + px(3), box.bottom - px(10)}, px(1), accentColor, accentColor);
+        RECT glyph{box.left + px(12), box.top, box.left + px(36), box.bottom};
+        SelectObject(dc, iconFont);
+        DrawTextW(dc, &pageIcons[id - IDC_SET_PAGE], 1, &glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        RECT label{box.left + px(46), box.top, box.right, box.bottom};
+        SelectObject(dc, textFont);
+        DrawTextW(dc, pageNames[id - IDC_SET_PAGE], -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    } else if (id >= IDC_SET_PALETTE) {
+        // The chosen color gets a ring of its own color and a check; every dot keeps the same size.
+        const COLORREF color = palette[id - IDC_SET_PALETTE];
+        if (checked || focus) {
+            const COLORREF ring = checked ? color : focusRing;
+            FillRounded(dc, box, (box.right - box.left) / 2, ring, ring);
+            InflateRect(&box, -px(2), -px(2));
+            FillRounded(dc, box, (box.right - box.left) / 2, cardColor, cardColor);
+            InflateRect(&box, -px(2), -px(2));
+        } else {
+            InflateRect(&box, -px(4), -px(4));
+        }
+        FillRounded(dc, box, (box.right - box.left) / 2, color, color);
+        if (checked) {
+            const bool light = GetRValue(color) * 299 + GetGValue(color) * 587 + GetBValue(color) * 114 > 180000;
+            const wchar_t check = L'\xE73E';
+            SelectObject(dc, chevronFont);
+            SetTextColor(dc, light ? inkColor : cardColor);
+            DrawTextW(dc, &check, 1, &box, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    } else {
+        // eghisON's switch: a 36 x 20 track with a 14 px white thumb, blue when on.
+        const int width = px(36), height = px(20), middle = (box.top + box.bottom) / 2;
+        RECT track{box.right - width - px(3), middle - height / 2, box.right - px(3), middle + height / 2};
+        if (focus) {
+            RECT ring = track;
+            InflateRect(&ring, px(3), px(3));
+            FillRounded(dc, ring, (ring.bottom - ring.top) / 2, focusRing, focusRing);
+        }
+        const COLORREF fill = checked ? (hot ? RGB(29, 78, 216) : accentColor) : (hot ? RGB(148, 163, 184) : fieldEdge);
+        FillRounded(dc, track, height / 2, fill, fill);
+        const int knob = px(14), knobLeft = checked ? track.right - px(3) - knob : track.left + px(3);
+        FillRounded(dc, {knobLeft, middle - knob / 2, knobLeft + knob, middle - knob / 2 + knob}, knob / 2, cardColor, cardColor);
+        RECT label{box.left, box.top, track.left - px(10), box.bottom};
+        SetTextColor(dc, noteColor);
+        DrawTextW(dc, checked ? L"켬" : L"끔", -1, &label, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+    SelectObject(dc, old);
+}
+
+// Combo boxes and hotkey fields keep their own behavior; only their face is repainted as a rounded field, and a
+// hotkey shows as key caps.
+void PaintField(HWND field, HDC dc, RECT box) {
+    const UINT dpi = GetDpiForWindow(field);
+    const auto px = [dpi](int value) { return geometry::UiPixels(value, dpi); };
+    const bool focus = GetFocus() == field, hot = hotField == field && !focus, hotkey = IsHotkeyField(GetDlgCtrlID(field));
+    SetDCBrushColor(dc, cardColor);
+    FillRect(dc, &box, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+    if (!hotkey) FillRounded(dc, box, px(8), hot ? pageColor : cardColor, focus ? accentColor : fieldEdge);
+    else if (focus) FillRounded(dc, box, px(8), cardColor, accentColor);  // recording: a field waiting for keys
+    else if (hot) FillRounded(dc, box, px(8), softColor, softColor);
+    const auto old = SelectObject(dc, textFont);
+    SetBkMode(dc, TRANSPARENT);
+    if (!hotkey) {
+        wchar_t text[64]{};
+        GetWindowTextW(field, text, 64);
+        RECT label{box.left + px(12), box.top, box.right - px(30), box.bottom};
+        SetTextColor(dc, inkColor);
+        DrawTextW(dc, text, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        const wchar_t chevron = SendMessageW(field, CB_GETDROPPEDSTATE, 0, 0) ? L'\xE70E' : L'\xE70D';
+        RECT glyph{box.right - px(30), box.top, box.right - px(10), box.bottom};
+        SelectObject(dc, chevronFont);
+        SetTextColor(dc, noteColor);
+        DrawTextW(dc, &chevron, 1, &glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    } else {
+        // PowerToys' shortcut look: the keys as caps on the right, then a pencil that says the field can be changed.
+        const wchar_t pencil = focus ? L'\xE765' : L'\xE70F';
+        RECT glyph{box.right - px(30), box.top, box.right - px(6), box.bottom};
+        SelectObject(dc, chevronFont);
+        SetTextColor(dc, focus ? accentColor : noteColor);
+        DrawTextW(dc, &pencil, 1, &glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(dc, textFont);
+        const int right = glyph.left - px(2);
+        if (const auto parts = ChordParts(static_cast<WORD>(SendMessageW(field, HKM_GETHOTKEY, 0, 0))); parts.empty()) {
+            RECT label{box.left + px(12), box.top, right, box.bottom};
+            SetTextColor(dc, focus ? accentColor : noteColor);
+            DrawTextW(dc, focus ? L"키를 누르세요" : L"없음", -1, &label, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        } else {
+            std::vector<SIZE> sizes(parts.size());
+            int width = 0;
+            for (size_t i = 0; i < parts.size(); ++i) {
+                GetTextExtentPoint32W(dc, parts[i].c_str(), static_cast<int>(parts[i].size()), &sizes[i]);
+                width += std::max<int>(sizes[i].cx + px(16), px(28)) + (i ? px(4) : 0);
+            }
+            // A raised key: a white top over a darker bottom edge.
+            const int middle = (box.top + box.bottom) / 2;
+            int left = std::max<int>(box.left + px(6), right - width);
+            SetTextColor(dc, inkColor);
+            for (size_t i = 0; i < parts.size(); ++i) {
+                RECT cap{left, middle - px(12), left + std::max<int>(sizes[i].cx + px(16), px(28)), middle + px(12)};
+                FillRounded(dc, cap, px(6), fieldEdge, fieldEdge);
+                RECT face{cap.left + 1, cap.top + 1, cap.right - 1, cap.bottom - px(2)};
+                FillRounded(dc, face, px(5), cardColor, cardColor);
+                DrawTextW(dc, parts[i].c_str(), -1, &face, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                left = cap.right + px(4);
+            }
+        }
+    }
+    SelectObject(dc, old);
+}
+
+LRESULT CALLBACK FieldProc(HWND field, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    switch (message) {
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        const HDC screen = BeginPaint(field, &paint);
+        RECT box{};
+        GetClientRect(field, &box);
+        const HDC dc = CreateCompatibleDC(screen);
+        const HBITMAP bitmap = CreateCompatibleBitmap(screen, box.right, box.bottom);
+        const auto oldBitmap = SelectObject(dc, bitmap);
+        PaintField(field, dc, box);
+        BitBlt(screen, 0, 0, box.right, box.bottom, dc, 0, 0, SRCCOPY);
+        SelectObject(dc, oldBitmap);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        EndPaint(field, &paint);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS: {
+        const LRESULT result = DefSubclassProc(field, message, wParam, lParam);
+        // The key caps show the chord; the control's caret would blink where its own text used to end.
+        if (message == WM_SETFOCUS && IsHotkeyField(GetDlgCtrlID(field))) DestroyCaret();
+        InvalidateRect(field, nullptr, FALSE);
+        return result;
+    }
+    case WM_MOUSEMOVE:
+        if (hotField != field) {
+            hotField = field;
+            InvalidateRect(field, nullptr, FALSE);
+            TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, field, 0};
+            TrackMouseEvent(&track);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        if (hotField == field) hotField = nullptr;
+        InvalidateRect(field, nullptr, FALSE);
+        break;
+    }
+    return DefSubclassProc(field, message, wParam, lParam);
+}
+
+void CreateSettingsControls(HWND dialog) {
+    const auto make = [dialog](const wchar_t* type, const wchar_t* text, DWORD style, int id) {
+        return CreateWindowExW(0, type, text, WS_CHILD | style, 0, 0, 0, 0, dialog,
+                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
+    };
+    for (int i = 0; i < static_cast<int>(pageNames.size()); ++i) {
+        make(L"BUTTON", pageNames[i], BS_AUTORADIOBUTTON | (i ? 0 : WS_GROUP | WS_TABSTOP), IDC_SET_PAGE + i);
+    }
+    make(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, IDC_SET_TITLE);
+    constexpr DWORD field = WS_TABSTOP | WS_GROUP;
+    for (int n = 0; n < static_cast<int>(std::size(settingRows)); ++n) {
+        const auto& row = settingRows[n];
+        // Labels come right before their control so screen readers name the control after them.
+        make(L"STATIC", row.title, SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS | SS_NOPREFIX, IDC_SET_LABEL + 2 * n);
+        make(L"STATIC", row.note, SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS | SS_NOPREFIX, IDC_SET_LABEL + 2 * n + 1);
+        if (IsSwitch(row.control)) make(L"BUTTON", row.title, BS_AUTOCHECKBOX | field, row.control);
+        else if (row.control == IDC_SET_COLOR) make(L"BUTTON", L"직접 선택…", BS_PUSHBUTTON | field, row.control);
+        else if (row.control == IDC_SET_UPDATE) make(L"BUTTON", L"업데이트 확인", BS_PUSHBUTTON | field, row.control);
+        else if (IsHotkeyField(row.control)) {
+            const HWND hotkey = make(HOTKEY_CLASSW, L"", field, row.control);
+            // The class adds a sunken edge outside the client area that FieldProc's face cannot cover.
+            SetWindowLongPtrW(hotkey, GWL_EXSTYLE, GetWindowLongPtrW(hotkey, GWL_EXSTYLE) & ~(WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
+            SetWindowLongPtrW(hotkey, GWL_STYLE, GetWindowLongPtrW(hotkey, GWL_STYLE) & ~WS_BORDER);
+            SetWindowPos(hotkey, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            SetWindowSubclass(hotkey, FieldProc, 2, 0);
+        }
+        else {
+            const HWND combo = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | field, row.control);
+            if (row.control == IDC_SET_RECORD) {
+                for (const auto text : {L"파일로 저장", L"클립보드에 복사"}) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
+            } else {
+                for (const auto& [key, name] : textKeys) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+            }
+            SetWindowSubclass(combo, FieldProc, 2, 0);
+            // The list pops up as a small rounded panel with a soft edge instead of a black box. Set while it is
+            // still hidden: changing its frame as it opens left it blank.
+            COMBOBOXINFO info{sizeof(info)};
+            if (GetComboBoxInfo(combo, &info) && info.hwndList) {
+                SetWindowLongPtrW(info.hwndList, GWL_STYLE, GetWindowLongPtrW(info.hwndList, GWL_STYLE) & ~WS_BORDER);
+                SetWindowPos(info.hwndList, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                const DWM_WINDOW_CORNER_PREFERENCE corner = DWMWCP_ROUNDSMALL;
+                DwmSetWindowAttribute(info.hwndList, DWMWA_WINDOW_CORNER_PREFERENCE, &corner, sizeof(corner));
+                DwmSetWindowAttribute(info.hwndList, DWMWA_BORDER_COLOR, &cardEdge, sizeof(cardEdge));
+            }
+        }
+        if (row.control == IDC_SET_COLOR) {
+            for (int i = 0; i < static_cast<int>(palette.size()); ++i) {
+                make(L"BUTTON", paletteNames[i], BS_AUTORADIOBUTTON | (i ? 0 : WS_GROUP | WS_TABSTOP), IDC_SET_PALETTE + i);
+            }
+        }
+    }
+    make(L"STATIC", hotkeyHint, SS_LEFT | SS_NOPREFIX, IDC_HOTKEY_ERROR);
+}
+
+// Every change applies at once, like the Windows Settings app.
+INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+    case WM_INITDIALOG: {
+        // Moved onto the cursor's monitor before sizing, so the DPI read below is that monitor's.
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        MONITORINFO monitor{sizeof(monitor)};
+        GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor);
+        SetWindowPos(dialog, nullptr, monitor.rcWork.left, monitor.rcWork.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        const UINT dpi = GetDpiForWindow(dialog);
+        RECT frame{0, 0, geometry::UiPixels(780, dpi), geometry::UiPixels(500, dpi)};
+        AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(dialog, GWL_STYLE)), FALSE,
+                                 static_cast<DWORD>(GetWindowLongPtrW(dialog, GWL_EXSTYLE)), dpi);
+        const int width = frame.right - frame.left, height = frame.bottom - frame.top;
+        SetWindowPos(dialog, nullptr, (monitor.rcWork.left + monitor.rcWork.right - width) / 2,
+                     (monitor.rcWork.top + monitor.rcWork.bottom - height) / 2, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+        DwmSetWindowAttribute(dialog, DWMWA_CAPTION_COLOR, &pageColor, sizeof(pageColor));  // Windows 11 only
+        CreateSettingsControls(dialog);
+        ApplySettingsFonts(dialog);
+        CheckDlgButton(dialog, IDC_SET_AUTOSTART, AutoStartEnabled());
+        CheckDlgButton(dialog, IDC_SET_AUTOSAVE, AutoSaveEnabled());
+        CheckDlgButton(dialog, IDC_SET_MASK, AutoMaskEnabled());
+        SyncPalette(dialog);
+        for (const auto& field : modifierFields) SendDlgItemMessageW(dialog, field.id, CB_SETCURSEL, TextKeyIndex(field.get()), 0);
+        SendDlgItemMessageW(dialog, IDC_SET_RECORD, CB_SETCURSEL, RecordToClipboard(), 0);
+        UseHotkeyFields(dialog);
+        hotkeyError = false;
+        ShowSettingsPage(dialog, settingsPage);
+        SetFocus(GetDlgItem(dialog, IDC_SET_PAGE + settingsPage));
+        return FALSE;
+    }
+    case WM_DPICHANGED: {
+        const auto* suggested = reinterpret_cast<const RECT*>(lParam);
+        SetWindowPos(dialog, nullptr, suggested->left, suggested->top, suggested->right - suggested->left,
+                     suggested->bottom - suggested->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        ApplySettingsFonts(dialog);
+        LayoutSettings(dialog);
+        return TRUE;
+    }
+    case WM_ERASEBKGND:
+        PaintSettings(dialog, reinterpret_cast<HDC>(wParam));
+        SetWindowLongPtrW(dialog, DWLP_MSGRESULT, TRUE);
+        return TRUE;
+    case WM_PRINTCLIENT:  // themed buttons and combo boxes ask for what is behind their corners
+        PaintSettings(dialog, reinterpret_cast<HDC>(wParam));
+        return TRUE;
+    case WM_CTLCOLORSTATIC: {
+        const auto dc = reinterpret_cast<HDC>(wParam);
+        const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
+        const bool onCard = id >= IDC_SET_LABEL;
+        const bool note = id == IDC_HOTKEY_ERROR || (onCard && (id - IDC_SET_LABEL) % 2);
+        SetTextColor(dc, id == IDC_HOTKEY_ERROR && hotkeyError ? RGB(196, 43, 28) : note ? noteColor : inkColor);
+        SetBkColor(dc, onCard ? cardColor : pageColor);
+        SetDCBrushColor(dc, onCard ? cardColor : pageColor);
+        return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
+    }
+    case WM_CTLCOLORLISTBOX:  // the combo boxes' drop-down lists
+        SetDCBrushColor(reinterpret_cast<HDC>(wParam), cardColor);
+        return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
+    case WM_MEASUREITEM: {  // sent once on creation, before the fonts; ApplySettingsFonts sets the real heights
+        auto& item = *reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+        item.itemHeight = geometry::UiPixels(item.itemID == static_cast<UINT>(-1) ? 26 : 28, GetDpiForWindow(dialog));
+        SetWindowLongPtrW(dialog, DWLP_MSGRESULT, TRUE);
+        return TRUE;
+    }
+    case WM_DRAWITEM: {
+        const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        if (item.CtlType != ODT_COMBOBOX) return FALSE;
+        // The face is FieldProc's; a draw of it from outside WM_PAINT (keyboard selection) just asks for that paint.
+        if ((item.itemState & ODS_COMBOBOXEDIT) || item.itemID == static_cast<UINT>(-1)) {
+            InvalidateRect(item.hwndItem, nullptr, FALSE);
+            return TRUE;
+        }
+        const UINT dpi = GetDpiForWindow(dialog);
+        const auto px = [dpi](int value) { return geometry::UiPixels(value, dpi); };
+        RECT row = item.rcItem;
+        SetDCBrushColor(item.hDC, cardColor);
+        FillRect(item.hDC, &row, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        const bool chosen = static_cast<int>(item.itemID) == SendMessageW(item.hwndItem, CB_GETCURSEL, 0, 0);
+        RECT pill{row.left + px(4), row.top + px(2), row.right - px(4), row.bottom - px(2)};
+        if (item.itemState & ODS_SELECTED) FillRounded(item.hDC, pill, px(6), chosen ? accentSoft : softColor, chosen ? accentSoft : softColor);
+        else if (chosen) FillRounded(item.hDC, pill, px(6), accentSoft, accentSoft);
+        if (chosen) FillRounded(item.hDC, {pill.left, pill.top + px(6), pill.left + px(3), pill.bottom - px(6)}, px(1), accentColor, accentColor);
+        wchar_t text[64]{};
+        SendMessageW(item.hwndItem, CB_GETLBTEXT, item.itemID, reinterpret_cast<LPARAM>(text));
+        const auto old = SelectObject(item.hDC, textFont);
+        SetBkMode(item.hDC, TRANSPARENT);
+        SetTextColor(item.hDC, inkColor);
+        RECT label{pill.left + px(10), pill.top, pill.right - px(8), pill.bottom};
+        DrawTextW(item.hDC, text, -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(item.hDC, old);
+        return TRUE;
+    }
+    case WM_NOTIFY: {
+        const auto& draw = *reinterpret_cast<const NMCUSTOMDRAW*>(lParam);
+        const int id = static_cast<int>(draw.hdr.idFrom);
+        if (draw.hdr.code != NM_CUSTOMDRAW || draw.dwDrawStage != CDDS_PREPAINT ||
+            !(IsSwitch(id) || id == IDC_SET_COLOR || id == IDC_SET_UPDATE ||
+              (id >= IDC_SET_PAGE && id < IDC_SET_PALETTE + static_cast<int>(palette.size())))) return FALSE;
+        DrawSettingsButton(dialog, draw);
+        SetWindowLongPtrW(dialog, DWLP_MSGRESULT, CDRF_SKIPDEFAULT);
+        return TRUE;
+    }
+    case WM_COMMAND: {
+        const int id = LOWORD(wParam), code = HIWORD(wParam);
+        // The repainted combo face shows the selection and the chevron's direction.
+        if (IsCombo(id) && (code == CBN_DROPDOWN || code == CBN_CLOSEUP || code == CBN_SELCHANGE)) {
+            InvalidateRect(reinterpret_cast<HWND>(lParam), nullptr, FALSE);
+        }
+        if (id >= IDC_SET_PAGE && id < IDC_SET_PAGE + static_cast<int>(pageNames.size())) {
+            if (code == BN_CLICKED && id - IDC_SET_PAGE != settingsPage) ShowSettingsPage(dialog, id - IDC_SET_PAGE);
+            return TRUE;
+        }
+        if (id >= IDC_SET_PALETTE && id < IDC_SET_PALETTE + static_cast<int>(palette.size())) {
+            if (code == BN_CLICKED) SetAnnotationColor(palette[id - IDC_SET_PALETTE]);
+            return TRUE;
+        }
+        if (id >= IDC_HOTKEY_FIRST && id < IDC_HOTKEY_FIRST + 4) {
+            const auto chord = static_cast<WORD>(SendDlgItemMessageW(dialog, id, HKM_GETHOTKEY, 0, 0));
+            if (code != EN_CHANGE || (!LOBYTE(chord) && HIBYTE(chord))) return TRUE;  // only modifiers held so far
+            const wchar_t* error = SetCaptureHotkey(id - IDC_HOTKEY_FIRST, chord);
+            hotkeyError = error != nullptr;
+            SetDlgItemTextW(dialog, IDC_HOTKEY_ERROR, error ? error : hotkeyHint);
+            return TRUE;
+        }
+        for (const auto& field : modifierFields) {
+            if (id != field.id) continue;
+            if (code != CBN_SELCHANGE) return TRUE;
+            const auto selected = SendDlgItemMessageW(dialog, id, CB_GETCURSEL, 0, 0);
+            if (selected < 0) return TRUE;
+            const UINT key = textKeys[selected].first, previous = field.get();
+            // The three keys stay distinct: the one that held this key takes over the old one.
+            for (const auto& other : modifierFields) {
+                if (other.id == id || other.get() != key) continue;
+                other.set(previous);
+                SendDlgItemMessageW(dialog, other.id, CB_SETCURSEL, TextKeyIndex(previous), 0);
+            }
+            field.set(key);
+            return TRUE;
+        }
+        switch (id) {
+        case IDC_SET_RECORD: {
+            if (code != CBN_SELCHANGE) return TRUE;
+            const DWORD value = SendDlgItemMessageW(dialog, IDC_SET_RECORD, CB_GETCURSEL, 0, 0) == 1;
+            if (RegSetKeyValueW(HKEY_CURRENT_USER, installKey, recordClipboard, REG_DWORD, &value, sizeof(value)) != ERROR_SUCCESS) {
+                Notify(L"설정을 저장하지 못했습니다");
+                SendDlgItemMessageW(dialog, IDC_SET_RECORD, CB_SETCURSEL, RecordToClipboard(), 0);
+            }
+            return TRUE;
+        }
+        case IDC_SET_COLOR:
+            ChooseAnnotationColor(dialog);
+            SyncPalette(dialog);
+            return TRUE;
+        case IDC_SET_MASK:
+            SetAutoMask(IsDlgButtonChecked(dialog, IDC_SET_MASK) == BST_CHECKED);
+            return TRUE;
+        case IDC_SET_AUTOSAVE:
+            SetAutoSave(dialog, IsDlgButtonChecked(dialog, IDC_SET_AUTOSAVE) == BST_CHECKED);
+            CheckDlgButton(dialog, IDC_SET_AUTOSAVE, AutoSaveEnabled());  // cancelling the folder picker leaves it off
+            return TRUE;
+        case IDC_SET_AUTOSTART:
+            if (!SetAutoStart(IsDlgButtonChecked(dialog, IDC_SET_AUTOSTART) == BST_CHECKED)) Notify(L"설정을 저장하지 못했습니다");
+            CheckDlgButton(dialog, IDC_SET_AUTOSTART, AutoStartEnabled());
+            return TRUE;
+        case IDC_SET_UPDATE:
+            CheckUpdateNow();
+            return TRUE;
+        case IDOK:
+        case IDCANCEL:
+            EndDialog(dialog, 0);
+            return TRUE;
+        }
+        return FALSE;
+    }
+    case WM_DESTROY:
+        UseHotkeyFields(nullptr);
+        for (HFONT* font : {&textFont, &noteFont, &titleFont, &iconFont, &chevronFont}) if (*font) DeleteObject(std::exchange(*font, nullptr));
+        hotField = nullptr;
+        settingCards.clear();
+        return FALSE;
+    }
+    return FALSE;
+}
+
 void TrayMenu(POINT point) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
+    if (Recording()) {
+        AppendMenuW(menu, MF_STRING, stopRecordCommand, L"녹화 중지");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    }
     if (preview) {
         AppendMenuW(menu, MF_STRING, previewCommand, L"미리보기 열기");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     }
-    AppendMenuW(menu, MF_STRING, colorCommand, L"주석 색상…");
-    AppendMenuW(menu, MF_STRING | (AutoMaskEnabled() ? MF_CHECKED : MF_UNCHECKED), maskCommand, L"개인정보 자동 가림");
-    AppendMenuW(menu, MF_STRING | (AutoSaveEnabled() ? MF_CHECKED : MF_UNCHECKED), autoSaveCommand, L"이미지 바로 저장…");
-    AppendMenuW(menu, MF_STRING, settingsCommand, L"단축키 설정…");
-    AppendMenuW(menu, MF_STRING | (AutoStartEnabled() ? MF_CHECKED : MF_UNCHECKED), autoStartCommand, L"Windows 시작 시 자동 실행");
+    AppendMenuW(menu, MF_STRING, settingsCommand, L"환경설정…");
     AppendMenuW(menu, MF_STRING, helpCommand, L"도움말");
     const std::wstring update = pendingUpdate ? L"v" + pendingUpdate->version + L" 업데이트 설치"
                                               : L"업데이트 확인 (현재 v" APP_VERSION L")";
     AppendMenuW(menu, MF_STRING | (installing ? MF_GRAYED : 0), updateCommand, update.c_str());
     AppendMenuW(menu, MF_STRING, quitCommand, L"종료");
     SetForegroundWindow(host);
-    const UINT command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                                        point.x, point.y, 0, host, nullptr);
+    const UINT command = TrackAppMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point, host);
     DestroyMenu(menu);
     PostMessageW(host, WM_NULL, 0, 0);
     if (command == quitCommand) {
+        FinishRecording();
         DestroyWindow(host);
+    } else if (command == stopRecordCommand) {
+        FinishRecording();
     } else if (command == previewCommand) {
         if (preview) {
             ShowWindow(preview, IsIconic(preview) ? SW_RESTORE : SW_SHOW);
             SetForegroundWindow(preview);
         }
     } else if (command == settingsCommand) {
-        ShowHotkeySettings(host, instance);
+        DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_SETTINGS), host, SettingsProc, 0);
     } else if (command == helpCommand) {
         ShowHelp(host);
-    } else if (command == maskCommand) {
-        SetAutoMask(!AutoMaskEnabled());
-    } else if (command == autoSaveCommand) {
-        SetAutoSave(host, !AutoSaveEnabled());
-    } else if (command == autoStartCommand) {
-        if (!SetAutoStart(!AutoStartEnabled())) Notify(L"자동 실행 설정을 저장하지 못했습니다.");
-    } else if (command == colorCommand) {
-        ChooseAnnotationColor(host);
     } else if (command == updateCommand) {
-        if (pendingUpdate) StartUpdate(host);
-        else {
-            manualCheck = true;
-            CheckForUpdate(host, updateChecked);
-        }
+        CheckUpdateNow();
     }
 }
 
@@ -717,7 +1331,8 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         }
         if (const int mode = CaptureModeForHotkey(wParam)) {
             constexpr WORD modifiers = MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_WIN;
-            if (HIWORD(lParam) == 'S' && (LOWORD(lParam) & modifiers) == MOD_CONTROL && preview &&
+            if (static_cast<Mode>(mode) == Mode::Record && Recording()) FinishRecording();
+            else if (HIWORD(lParam) == 'S' && (LOWORD(lParam) & modifiers) == MOD_CONTROL && preview &&
                 GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) == preview) {
                 if (IsWindowEnabled(preview)) PostMessageW(preview, previewSaveMessage, 0, 0);
             } else BeginCapture(static_cast<Mode>(mode));
@@ -744,8 +1359,7 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
             SetUpdateAvailable(true);
             if (manual) StartUpdate(window);
         } else if (manual) {
-            Notify(wParam ? L"최신 버전(v" APP_VERSION L")을 사용 중입니다." : L"업데이트를 확인하지 못했습니다. 네트워크 연결 후 다시 시도하세요.",
-                   wParam ? NIIF_INFO : NIIF_WARNING);
+            Notify(wParam ? L"최신 버전입니다 (v" APP_VERSION L")" : L"업데이트를 확인하지 못했습니다", !wParam);
         }
         return 0;
     }
@@ -753,11 +1367,15 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         if (wParam) DestroyWindow(window);  // the swap script waits for this exe to unlock
         else {
             installing = false;
-            Notify(L"업데이트를 내려받지 못했습니다. 잠시 후 다시 시도하세요.");
+            Notify(L"업데이트를 내려받지 못했습니다");
         }
+        return 0;
+    case recordingEnded:
+        FinishRecording();
         return 0;
     case WM_DESTROY: {
         CloseSelector();
+        if (Recording()) DeleteFileW(StopRecording().c_str());
         if (preview) DestroyWindow(preview);
         auto icon = TrayIcon();
         Shell_NotifyIconW(NIM_DELETE, &icon);
@@ -790,7 +1408,7 @@ void StartUpdate(HWND owner) {
     prompt += L"지금 설치하고 다시 시작할까요? 열린 캡처는 닫힙니다.";
     if (MessageBoxW(owner, prompt.c_str(), appName, MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST) != IDYES) return;
     installing = true;
-    Notify(L"업데이트를 내려받는 중입니다…", NIIF_INFO);
+    Notify(L"업데이트를 내려받습니다", false);
     InstallUpdate(*pendingUpdate, host, updateInstalled);
 }
 
@@ -807,12 +1425,14 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     }
 
     instance = module;
+    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_HOTKEY_CLASS};
+    InitCommonControlsEx(&controls);
     LoadAppFont(module);
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     if (RegisterAppClass(hostClass, HostProc, IDC_ARROW) &&
         RegisterAppClass(selectorClass, SelectorProc, IDC_CROSS) &&
         RegisterAppClass(frozenClass, FrozenProc, IDC_CROSS) &&
-        RegisterPreview(instance)) {
+        RegisterPreview(instance) && RegisterToast(instance)) {
         host = CreateWindowExW(WS_EX_TOOLWINDOW, hostClass, appName, WS_POPUP,
                                0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
     }
@@ -824,10 +1444,10 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
         return 1;
     }
 
-    if (!RegisterCaptureHotkeys(host)) Notify(L"일부 단축키가 이미 사용 중입니다. 알림 영역 메뉴에서 변경할 수 있습니다.");
-    if (!RegisterStartup()) Notify(L"Windows 로그인 자동 시작을 등록할 수 없습니다.");
-    if (wcsstr(GetCommandLineW(), L"--updated")) Notify(L"v" APP_VERSION L"로 업데이트했습니다.", NIIF_INFO);
-    if (wcsstr(GetCommandLineW(), L"--update-failed")) Notify(L"업데이트를 설치하지 못했습니다. 다시 시도하세요.");
+    if (!RegisterCaptureHotkeys(host)) Notify(L"일부 단축키가 사용 중입니다. 환경설정에서 바꾸세요");
+    if (!RegisterStartup()) Notify(L"자동 시작을 등록하지 못했습니다");
+    if (wcsstr(GetCommandLineW(), L"--updated")) Notify(L"v" APP_VERSION L"로 업데이트했습니다", false);
+    if (wcsstr(GetCommandLineW(), L"--update-failed")) Notify(L"업데이트를 설치하지 못했습니다");
     CheckForUpdate(host, updateChecked);
     SetTimer(host, updateTimer, 30 * 60 * 1000, nullptr);
 

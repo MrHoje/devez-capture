@@ -1,6 +1,6 @@
-#define IDD_HOTKEYS 100
 #define IDC_HOTKEY_FIRST 1001
-#define IDC_HOTKEY_ERROR 1004
+// IDC_HOTKEY_FIRST + 3 is the recording hotkey.
+#define IDC_HOTKEY_ERROR 1008
 #define IDC_STAMP_KEY 1005
 #define IDC_PLAIN_BOX_KEY 1006
 #define IDC_ARROW_KEY 1007
@@ -8,3 +8,16 @@
 #define IDD_HELP 120
 #define IDC_HELP_TEXT 1201
 #define IDI_CAPTURE 130
+#define IDD_SETTINGS 140
+#define IDC_SET_COLOR 1402
+#define IDC_SET_MASK 1403
+#define IDC_SET_AUTOSAVE 1404
+#define IDC_SET_RECORD 1405
+#define IDC_SET_UPDATE 1406
+#define IDC_SET_AUTOSTART 1407
+#define IDC_SET_TITLE 1408
+// IDC_SET_PAGE + 0..4 are the side menu items, IDC_SET_PALETTE + 0..7 the color swatches.
+#define IDC_SET_PAGE 1410
+#define IDC_SET_PALETTE 1420
+// Card labels are IDC_SET_LABEL + 2 * row (title) and + 1 (description).
+#define IDC_SET_LABEL 1500

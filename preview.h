@@ -11,6 +11,8 @@ bool RegisterPreview(HINSTANCE instance);
 bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instance);
 // One color for boxes, stamps and text.
 void ChooseAnnotationColor(HWND owner);
+void SetAnnotationColor(COLORREF color);
+COLORREF AnnotationColor();
 // Modal help dialog listing every feature and the current capture hotkeys.
 void ShowHelp(HWND owner);
 // Defined in main.cpp: the tray menu at a screen point, and the prompt that installs a found update.

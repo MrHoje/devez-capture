@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include <objidl.h>
+#include <commctrl.h>
 #include <gdiplus.h>
 #include <shobjidl.h>
 #include <wrl/client.h>
@@ -59,6 +60,108 @@ void ReleaseAppFont() {
 HFONT AppFont(int height, DWORD quality) {
     return CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, quality, DEFAULT_PITCH, L"Pretendard");
+}
+
+namespace {
+struct MenuText {
+    std::wstring label, keys;  // keys: what followed the tab, drawn on the right; an empty label is a separator
+};
+std::vector<MenuText> menuTexts;
+HFONT menuFont;
+
+LRESULT CALLBACK MenuOwnerProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    const UINT dpi = GetDpiForWindow(window);
+    const auto px = [dpi](int value) { return MulDiv(value, dpi, 96); };
+    if (message == WM_MEASUREITEM) {
+        auto& item = *reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
+        if (item.CtlType != ODT_MENU || item.itemData >= menuTexts.size()) return DefSubclassProc(window, message, wParam, lParam);
+        const auto& text = menuTexts[item.itemData];
+        if (text.label.empty()) {
+            item.itemWidth = 0;
+            item.itemHeight = px(9);
+            return TRUE;
+        }
+        SIZE label{}, keys{};
+        if (HDC dc = GetDC(window)) {
+            const auto old = SelectObject(dc, menuFont);
+            GetTextExtentPoint32W(dc, text.label.c_str(), static_cast<int>(text.label.size()), &label);
+            GetTextExtentPoint32W(dc, text.keys.c_str(), static_cast<int>(text.keys.size()), &keys);
+            SelectObject(dc, old);
+            ReleaseDC(window, dc);
+        }
+        item.itemWidth = px(16) + label.cx + (text.keys.empty() ? 0 : px(32) + keys.cx) + px(8);
+        item.itemHeight = px(32);
+        return TRUE;
+    }
+    if (message == WM_DRAWITEM) {
+        const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(lParam);
+        if (item.CtlType != ODT_MENU || item.itemData >= menuTexts.size()) return DefSubclassProc(window, message, wParam, lParam);
+        const auto& text = menuTexts[item.itemData];
+        RECT row = item.rcItem;
+        SetDCBrushColor(item.hDC, RGB(255, 255, 255));
+        FillRect(item.hDC, &row, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        if (text.label.empty()) {
+            const int middle = (row.top + row.bottom) / 2;
+            RECT line{row.left + px(8), middle, row.right - px(8), middle + 1};
+            SetDCBrushColor(item.hDC, RGB(226, 232, 240));
+            FillRect(item.hDC, &line, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            return TRUE;
+        }
+        const bool disabled = item.itemState & (ODS_GRAYED | ODS_DISABLED);
+        if ((item.itemState & ODS_SELECTED) && !disabled) {
+            FillRounded(item.hDC, {row.left + px(4), row.top + px(1), row.right - px(4), row.bottom - px(1)}, px(6),
+                        RGB(241, 245, 249), RGB(241, 245, 249));
+        }
+        const auto old = SelectObject(item.hDC, menuFont);
+        SetBkMode(item.hDC, TRANSPARENT);
+        SetTextColor(item.hDC, disabled ? RGB(148, 163, 184) : RGB(15, 23, 42));
+        RECT label{row.left + px(16), row.top, row.right - px(16), row.bottom};
+        DrawTextW(item.hDC, text.label.c_str(), -1, &label, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        if (!text.keys.empty()) {
+            SetTextColor(item.hDC, disabled ? RGB(148, 163, 184) : RGB(100, 116, 139));
+            DrawTextW(item.hDC, text.keys.c_str(), -1, &label, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        }
+        SelectObject(item.hDC, old);
+        return TRUE;
+    }
+    return DefSubclassProc(window, message, wParam, lParam);
+}
+}  // namespace
+
+UINT TrackAppMenu(HMENU menu, UINT flags, POINT screen, HWND owner) {
+    menuTexts.clear();
+    for (int i = 0, count = GetMenuItemCount(menu); i < count; ++i) {
+        wchar_t buffer[128]{};
+        MENUITEMINFOW info{sizeof(info), MIIM_FTYPE | MIIM_STRING};
+        info.dwTypeData = buffer;
+        info.cch = static_cast<UINT>(std::size(buffer));
+        if (!GetMenuItemInfoW(menu, i, TRUE, &info)) continue;
+        std::wstring label = info.fType & MFT_SEPARATOR ? L"" : buffer, keys;
+        if (const auto tab = label.find(L'\t'); tab != std::wstring::npos) {
+            keys = label.substr(tab + 1);
+            label.resize(tab);
+        }
+        menuTexts.push_back({std::move(label), std::move(keys)});
+        MENUITEMINFOW owned{sizeof(owned), MIIM_FTYPE | MIIM_DATA};
+        owned.fType = info.fType | MFT_OWNERDRAW;
+        owned.dwItemData = menuTexts.size() - 1;
+        SetMenuItemInfoW(menu, i, TRUE, &owned);
+    }
+    menuFont = AppFont(MulDiv(13, GetDpiForWindow(owner), 96), CLEARTYPE_QUALITY);
+    const HBRUSH white = CreateSolidBrush(RGB(255, 255, 255));  // the margins around the items match them
+    MENUINFO look{sizeof(look), MIM_BACKGROUND};
+    look.hbrBack = white;
+    SetMenuInfo(menu, &look);
+    SetWindowSubclass(owner, MenuOwnerProc, 7, 0);
+    // TPM_NONOTIFY would also stop the measure and draw messages the items need.
+    const UINT command = TrackPopupMenu(menu, flags & ~TPM_NONOTIFY, screen.x, screen.y, 0, owner, nullptr);
+    RemoveWindowSubclass(owner, MenuOwnerProc, 7);
+    look.hbrBack = nullptr;
+    SetMenuInfo(menu, &look);
+    DeleteObject(white);
+    DeleteObject(std::exchange(menuFont, nullptr));
+    menuTexts.clear();
+    return command;
 }
 
 bool WritePng(const ::Image& image, const wchar_t* path) {
@@ -235,7 +338,7 @@ void DrawArrow(HDC dc, POINT tail, POINT tip, int width, int head, COLORREF colo
 }
 
 // Windows 11 ships Segoe Fluent Icons; Windows 10 has the same glyph codes in Segoe MDL2 Assets.
-static const wchar_t* IconFace() {
+const wchar_t* IconFace() {
     LOGFONTW query{};
     query.lfCharSet = DEFAULT_CHARSET;
     wcscpy_s(query.lfFaceName, L"Segoe Fluent Icons");

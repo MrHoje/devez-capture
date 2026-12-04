@@ -66,6 +66,15 @@ constexpr RECT FitWorkArea(RECT bounds, RECT work) {
     return {left, top, left + width, top + height};
 }
 
+// Centered under box, else over it, else inside its bottom edge when box fills work top to bottom.
+constexpr RECT StopButtonBounds(RECT box, RECT work, SIZE size, LONG gap) {
+    const LONG left = std::clamp((box.left + box.right - size.cx) / 2, work.left, work.right - size.cx);
+    if (box.bottom + gap + size.cy <= work.bottom) return {left, box.bottom + gap, left + size.cx, box.bottom + gap + size.cy};
+    if (box.top - gap - size.cy >= work.top) return {left, box.top - gap - size.cy, left + size.cx, box.top - gap};
+    const LONG bottom = std::min(box.bottom, work.bottom) - gap;
+    return {left, bottom - size.cy, left + size.cx, bottom};
+}
+
 constexpr RECT FitDpiChange(RECT suggested, RECT work) {
     if (suggested.right - suggested.left > work.right - work.left ||
         suggested.bottom - suggested.top > work.bottom - work.top) return FitWorkArea(suggested, work);
