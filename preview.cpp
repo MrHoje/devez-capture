@@ -962,7 +962,7 @@ LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         return 0;
     }
     if (message == WM_SETCURSOR) {
-        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
         return TRUE;
     }
     if (message == WM_TIMER && wParam == caretTimer) {
@@ -1349,6 +1349,8 @@ void UpdateAdjustment(POINT point) {
         if (std::abs(point.x - adjustment.click.x) < GetSystemMetricsForDpi(SM_CXDRAG, dpi) &&
             std::abs(point.y - adjustment.click.y) < GetSystemMetricsForDpi(SM_CYDRAG, dpi)) return;
         adjustment.dragging = true;
+        // A text note hovers with the arrow, but moving it shows the box's move cursor.
+        if (adjustment.handle < 0) SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
     }
     const auto source = ImageSize(*latest);
     const auto position = ToImage(point, canvas, source);
@@ -1638,7 +1640,7 @@ void CombineTabs(HWND window, int left, int right) {
         return;
     }
     const auto sa = ImageSize(*a.image), sb = ImageSize(*b.image);
-    constexpr LONG line = 3;  // divider between the two images, in the note color
+    constexpr LONG line = 5;  // divider between the two images, in the note color
     const LONG offset = sa.cx + line;
     const SIZE size{offset + sb.cx, std::max(sa.cy, sb.cy)};
     auto image = std::make_unique<Image>(size);
@@ -1651,7 +1653,8 @@ void CombineTabs(HWND window, int left, int right) {
     for (LONG y = 0; y < sa.cy; ++y) {
         std::copy_n(static_cast<const DWORD*>(a.image->pixels) + y * sa.cx, sa.cx, out + y * size.cx);
     }
-    for (LONG y = 0; y < size.cy; ++y) std::fill_n(out + y * size.cx + sa.cx, line, 0xFF000000 | GetRValue(red) << 16 | GetGValue(red) << 8 | GetBValue(red));
+    const DWORD color = 0xFF000000 | GetRValue(noteColor) << 16 | GetGValue(noteColor) << 8 | GetBValue(noteColor);
+    for (LONG y = 0; y < size.cy; ++y) std::fill_n(out + y * size.cx + sa.cx, line, color);
     for (LONG y = 0; y < sb.cy; ++y) {
         std::copy_n(static_cast<const DWORD*>(b.image->pixels) + y * sb.cx, sb.cx, out + y * size.cx + offset);
     }
@@ -1939,7 +1942,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                 return TRUE;
             }
             if (const int hit = NoteAt(point); hit >= 0) {
-                SetCursor(LoadCursorW(nullptr, annotations[hit].tool == Tool::Text ? IDC_IBEAM : IDC_SIZEALL));
+                SetCursor(LoadCursorW(nullptr, annotations[hit].tool == Tool::Text ? IDC_ARROW : IDC_SIZEALL));
                 return TRUE;
             }
         }
