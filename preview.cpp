@@ -308,19 +308,6 @@ void PaintTitleBar(HDC dc, HWND window, RECT dirty) {
     const RECT divider{dividerX, title.bottom / 2 - dividerHalf, dividerX + std::max(1, UiScale(window, 1)), title.bottom / 2 + dividerHalf};
     SetDCBrushColor(dc, RGB(204, 204, 204));
     FillRect(dc, &divider, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-    // The app name only; the capture time and status read in the status bar.
-    title.left = UiScale(window, 14);
-    title.right = ControlsLeft(window) - UiScale(window, 8);
-    if (IsRectEmpty(&title)) return;
-    if (HFONT font = CreateFontW(-UiScale(window, 13), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-                                 OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard")) {
-        const auto original = SelectObject(dc, font);
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(27, 27, 27));
-        DrawTextW(dc, L"DevezCapture", -1, &title, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-        SelectObject(dc, original);
-        DeleteObject(font);
-    }
 }
 
 SIZE ImageSize(const Image& image) {
