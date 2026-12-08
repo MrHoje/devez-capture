@@ -47,6 +47,7 @@ constexpr wchar_t stampKey[] = L"StampSize";
 constexpr wchar_t textModifierKey[] = L"StampKey";
 constexpr wchar_t plainBoxKey[] = L"PlainBoxKey";
 constexpr wchar_t arrowKey[] = L"ArrowKey";
+constexpr wchar_t mosaicKey[] = L"MosaicKey";
 constexpr COLORREF emptyArea = RGB(232, 232, 232);  // gray only: the image shadow is mixed from its red channel
 constexpr COLORREF selectionFrame = RGB(0, 120, 215);
 constexpr COLORREF windowBorder = RGB(112, 112, 112);
@@ -60,7 +61,7 @@ constexpr UINT editorReflow = WM_APP + 4;
 constexpr UINT maskFound = WM_APP + 5;
 constexpr UINT previewPresented = WM_APP + 6;
 
-enum class Tool { None, Box, Text, Stamp, Mask, Arrow };
+enum class Tool { None, Box, Text, Stamp, Mask, Arrow, Mosaic };
 
 struct MaskResult {
     unsigned generation;
@@ -191,6 +192,31 @@ void SwapActive() {
 UINT textModifier = VK_MENU;
 UINT plainBoxModifier = VK_CONTROL;
 UINT arrowModifier = VK_SHIFT;
+UINT mosaicModifier = 'M';
+// Stamp, plain box, arrow and mosaic, in the order the registry values are read.
+constexpr std::array<UINT, 4> defaultToolKeys{VK_MENU, VK_CONTROL, VK_SHIFT, 'M'};
+
+// A key that repeats an earlier one takes the first default still free, so one held key never means two tools.
+constexpr std::array<UINT, 4> DistinctToolKeys(std::array<UINT, 4> keys) {
+    for (size_t i = 1; i < keys.size(); ++i) {
+        const auto used = [&keys, i](UINT key) {
+            for (size_t j = 0; j < i; ++j) if (keys[j] == key) return true;
+            return false;
+        };
+        if (!used(keys[i])) continue;
+        for (const UINT key : defaultToolKeys) {
+            if (!used(key)) {
+                keys[i] = key;
+                break;
+            }
+        }
+    }
+    return keys;
+}
+
+static_assert(DistinctToolKeys({VK_CONTROL, VK_CONTROL, VK_SHIFT, 'M'})[1] == VK_MENU &&
+              DistinctToolKeys({VK_MENU, VK_CONTROL, 'M', 'M'})[3] == VK_SHIFT &&
+              DistinctToolKeys({'Q', VK_CONTROL, VK_SHIFT, 'Q'})[3] == VK_MENU);
 int wheel = 0;
 int wheelNote = -1;
 size_t wheelHistory;
@@ -512,9 +538,13 @@ void PaintStatusBar(HDC dc, HWND window, RECT dirty) {
     HFONT regular = AppFont(UiScale(window, 12), CLEARTYPE_QUALITY);
     HFONT bold = CreateFontW(-UiScale(window, 11), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                              CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard");
-    if (!regular || !bold) {
+    // A held key's name turns bold; every name is measured bold so pressing one never shifts the legend.
+    HFONT strong = CreateFontW(-UiScale(window, 12), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                               CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard");
+    if (!regular || !bold || !strong) {
         if (regular) DeleteObject(regular);
         if (bold) DeleteObject(bold);
+        if (strong) DeleteObject(strong);
         return;
     }
     const auto originalFont = SelectObject(dc, regular);
@@ -524,21 +554,29 @@ void PaintStatusBar(HDC dc, HWND window, RECT dirty) {
         for (const auto& [vk, label] : textKeys) if (vk == key) return label;
         return L"";
     };
-    const std::pair<std::wstring, const wchar_t*> legend[] = {
-        {L"번호 없는 사각형", name(plainBoxModifier)}, {L"스탬프", name(textModifier)}, {L"화살표", name(arrowModifier)}};
+    struct LegendItem {
+        std::wstring label;
+        UINT vk;
+    };
+    const LegendItem legend[] = {
+        {L"번호 없는 사각형", plainBoxModifier}, {L"스탬프", textModifier}, {L"화살표", arrowModifier}, {L"모자이크", mosaicModifier}};
+    // A held tool key lights its cap, so the tool the next click or drag uses is visible before it starts.
+    const bool active = GetActiveWindow() == window;
     LONG legendWidth = margin * static_cast<LONG>(std::size(legend) - 1);
-    for (const auto& [label, key] : legend) legendWidth += LegendWidth(dc, regular, bold, label, key, nameGap, keyPad);
+    for (const auto& [label, vk] : legend) legendWidth += LegendWidth(dc, strong, bold, label, name(vk), nameGap, keyPad);
     RECT left{bar.left + margin, bar.top, bar.right - margin, bar.bottom};
     // The legend gives way to the title on a narrow window, since the title carries copy and save results.
     if (left.right - left.left >= legendWidth + UiScale(window, 240)) {
         LONG x = left.right - legendWidth;
         left.right = x - margin;
         const LONG capHeight = UiScale(window, 18), capTop = (bar.top + bar.bottom - capHeight) / 2;
-        for (const auto& [label, key] : legend) {
-            const LONG width = LegendWidth(dc, regular, bold, label, key, nameGap, keyPad);
+        for (const auto& [label, vk] : legend) {
+            const wchar_t* key = name(vk);
+            const bool held = active && GetKeyState(static_cast<int>(vk)) < 0;
+            const LONG width = LegendWidth(dc, strong, bold, label, key, nameGap, keyPad);
             RECT text{x, bar.top, x + width, bar.bottom};
-            SelectObject(dc, regular);
-            SetTextColor(dc, RGB(92, 92, 92));
+            SelectObject(dc, held ? strong : regular);
+            SetTextColor(dc, held ? selectionFrame : RGB(92, 92, 92));
             DrawTextW(dc, label.c_str(), -1, &text, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
             RECT cap{};
             SelectObject(dc, bold);
@@ -547,9 +585,10 @@ void PaintStatusBar(HDC dc, HWND window, RECT dirty) {
             // A darker copy one pixel lower gives the keycap its thicker bottom edge.
             RECT base = cap;
             OffsetRect(&base, 0, std::max(1, UiScale(window, 1)));
-            FillRounded(dc, base, UiScale(window, 4), RGB(196, 196, 196), RGB(196, 196, 196));
-            FillRounded(dc, cap, UiScale(window, 4), RGB(255, 255, 255), RGB(212, 212, 212));
-            SetTextColor(dc, RGB(27, 27, 27));
+            const COLORREF edge = held ? RGB(0, 84, 153) : RGB(196, 196, 196);
+            FillRounded(dc, base, UiScale(window, 4), edge, edge);
+            FillRounded(dc, cap, UiScale(window, 4), held ? selectionFrame : RGB(255, 255, 255), held ? selectionFrame : RGB(212, 212, 212));
+            SetTextColor(dc, held ? RGB(255, 255, 255) : RGB(27, 27, 27));
             DrawTextW(dc, key, -1, &cap, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
             x += width + margin;
         }
@@ -573,6 +612,7 @@ void PaintStatusBar(HDC dc, HWND window, RECT dirty) {
     SelectObject(dc, originalFont);
     DeleteObject(regular);
     DeleteObject(bold);
+    DeleteObject(strong);
 }
 
 void SetHotTab(HWND window, int index) {
@@ -683,6 +723,33 @@ void DrawAnnotation(HDC dc, const Annotation& note, RECT canvas, SIZE source) {
     if (note.tool == Tool::Mask) {
         // A solid fill, unlike a mosaic, leaves no pixels to reconstruct digits from.
         FillRect(dc, &box, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+        return;
+    }
+    if (note.tool == Tool::Mosaic) {
+        // Blocks average the capture itself, so notes drawn earlier under the mosaic stay as they are.
+        const RECT image{0, 0, source.cx, source.cy};
+        RECT area{};
+        if (!IntersectRect(&area, &note.bounds, &image)) return;
+        const auto* pixels = static_cast<const BYTE*>(latest->pixels);
+        const LONG block = std::max(1, note.size);
+        for (LONG y = area.top; y < area.bottom; y += block) {
+            for (LONG x = area.left; x < area.right; x += block) {
+                const RECT cell{x, y, std::min(x + block, area.right), std::min(y + block, area.bottom)};
+                unsigned long long sumBlue = 0, sumGreen = 0, sumRed = 0;
+                for (LONG py = cell.top; py < cell.bottom; ++py) {
+                    const BYTE* pixel = pixels + (static_cast<size_t>(py) * source.cx + cell.left) * 4;
+                    for (LONG px = cell.left; px < cell.right; ++px, pixel += 4) {
+                        sumBlue += pixel[0];
+                        sumGreen += pixel[1];
+                        sumRed += pixel[2];
+                    }
+                }
+                const auto count = static_cast<unsigned long long>(cell.right - cell.left) * (cell.bottom - cell.top);
+                SetDCBrushColor(dc, RGB(sumRed / count, sumGreen / count, sumBlue / count));
+                const auto shown = ToCanvas(cell, canvas, source);
+                FillRect(dc, &shown, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            }
+        }
         return;
     }
     if (note.tool == Tool::Box) {
@@ -1015,7 +1082,17 @@ void RepaintEditor(HWND window) {
     ShowEditorCaret(window);
 }
 
+// Repaints the status bar when a tool key goes down or up, so its cap lights while held.
+void RefreshHeldKey(UINT message, WPARAM key, LPARAM flags) {
+    const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    if (!preview || (!down && message != WM_KEYUP && message != WM_SYSKEYUP) || (down && (flags & 0x40000000))) return;
+    if (key != textModifier && key != plainBoxModifier && key != arrowModifier && key != mosaicModifier) return;
+    const auto status = StatusRect(preview);
+    InvalidateRect(preview, &status, FALSE);
+}
+
 LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    RefreshHeldKey(message, wParam, lParam);
     if (message == WM_IME_STARTCOMPOSITION) composing = true;
     if (message == WM_IME_ENDCOMPOSITION) composing = false;
     if (message == WM_MOUSEWHEEL) return SendMessageW(preview, message, wParam, lParam);
@@ -1582,7 +1659,7 @@ void DrawDraft(HDC dc, HWND window) {
         DrawArrow(dc, {draft.bounds.left, draft.bounds.top}, {draft.bounds.right, draft.bounds.bottom},
                   Scaled(draft.size, canvas, source), Scaled(ArrowHead(draft.size), canvas, source), noteColor);
     }
-    if (draft.tool == Tool::Text) DrawTextFrame(dc, draft.bounds);
+    if (draft.tool == Tool::Text || draft.tool == Tool::Mosaic) DrawTextFrame(dc, draft.bounds);
 }
 
 // The dragged tab follows the pointer, keeping the spot where it was grabbed.
@@ -1775,7 +1852,13 @@ void ShowTabMenu(HWND window, POINT point, int tab) {
 }
 
 LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    RefreshHeldKey(message, wParam, lParam);
     switch (message) {
+    case WM_ACTIVATE: {  // a key let go in another window would leave its cap lit
+        const auto status = StatusRect(window);
+        InvalidateRect(window, &status, FALSE);
+        break;
+    }
     case WM_CREATE:
         captionButtons = {MakeControl(window, minimizeButton, L"최소화"),
                           MakeControl(window, maximizeButton, L"최대화"),
@@ -1939,6 +2022,18 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             SetCapture(window);
             return 0;
         }
+        if (GetKeyState(static_cast<int>(mosaicModifier)) < 0) {
+            // Mosaic key + drag pixelates the area, even over other notes; blocks grow with the image.
+            Select(-1);
+            if (!PtInRect(&canvas, point)) return 0;
+            const auto source = ImageSize(*latest);
+            dragStart = point;
+            draft = {{}, Tool::Mosaic, std::max(6, static_cast<int>(std::min(source.cx, source.cy) / 100)), {}};
+            paintDraft = false;
+            wheel = 0;
+            SetCapture(window);
+            return 0;
+        }
         const int handle = HandleAt(point);
         const int hit = handle >= 0 ? selected : NoteAt(point);
         Select(hit);
@@ -2011,7 +2106,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         return 0;
     case WM_SETCURSOR:
         if (reinterpret_cast<HWND>(wParam) == window && LOWORD(lParam) == HTCLIENT &&
-            GetKeyState(static_cast<int>(textModifier)) >= 0 && GetKeyState(static_cast<int>(arrowModifier)) >= 0) {
+            GetKeyState(static_cast<int>(textModifier)) >= 0 && GetKeyState(static_cast<int>(arrowModifier)) >= 0 &&
+            GetKeyState(static_cast<int>(mosaicModifier)) >= 0) {
             POINT point{};
             GetCursorPos(&point);
             ScreenToClient(window, &point);
@@ -2053,7 +2149,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         }
         // Right button draws text and left draws boxes and arrows; the other button's release must not end the draft.
-        if (right ? draft.tool == Tool::Text : draft.tool == Tool::Box || draft.tool == Tool::Arrow) {
+        if (right ? draft.tool == Tool::Text : draft.tool == Tool::Box || draft.tool == Tool::Arrow || draft.tool == Tool::Mosaic) {
             const auto tool = draft.tool;
             const auto canvas = Canvas(window);
             UpdateDraft({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, canvas);
@@ -2146,7 +2242,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         }
         auto* note = draft.tool != Tool::None ? &draft : (selected >= 0 ? &annotations[selected] : nullptr);
-        if (!note || note->tool == Tool::Mask) return 0;
+        if (!note || note->tool == Tool::Mask || note->tool == Tool::Mosaic) return 0;
         wheel += GET_WHEEL_DELTA_WPARAM(wParam);
         const int steps = wheel / WHEEL_DELTA;
         wheel %= WHEEL_DELTA;
@@ -2414,6 +2510,15 @@ void SetArrowKey(UINT key) {
     if (preview) InvalidateRect(preview, nullptr, FALSE);
 }
 
+UINT MosaicKey() { return mosaicModifier; }
+
+void SetMosaicKey(UINT key) {
+    mosaicModifier = key;
+    const DWORD value = key;
+    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, mosaicKey, REG_DWORD, &value, sizeof(value));
+    if (preview) InvalidateRect(preview, nullptr, FALSE);
+}
+
 bool RegisterPreview(HINSTANCE instance) {
     DWORD bytes = sizeof(savedBounds);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, L"PreviewBounds", RRF_RT_REG_BINARY,
@@ -2432,21 +2537,18 @@ bool RegisterPreview(HINSTANCE instance) {
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, autoMaskKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS) {
         autoMask = value != 0;
     }
-    bytes = sizeof(value);
-    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, textModifierKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
-        (value == VK_MENU || value == VK_CONTROL || value == VK_SHIFT)) textModifier = value;
-    bytes = sizeof(value);
-    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, plainBoxKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
-        (value == VK_MENU || value == VK_CONTROL || value == VK_SHIFT)) plainBoxModifier = value;
-    // An older stamp key may already be Ctrl; the two keys must differ or the stamp would swallow every box.
-    if (plainBoxModifier == textModifier) plainBoxModifier = textModifier == VK_CONTROL ? VK_MENU : VK_CONTROL;
-    bytes = sizeof(value);
-    if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, arrowKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
-        (value == VK_MENU || value == VK_CONTROL || value == VK_SHIFT)) arrowModifier = value;
-    // Unset or clashing, the arrow takes whichever of Alt, Ctrl and Shift the other two leave free.
-    if (arrowModifier == textModifier || arrowModifier == plainBoxModifier) {
-        for (const auto& [key, name] : textKeys) if (key != textModifier && key != plainBoxModifier) arrowModifier = key;
+    auto keys = defaultToolKeys;
+    const std::array keyNames{textModifierKey, plainBoxKey, arrowKey, mosaicKey};
+    for (size_t i = 0; i < keys.size(); ++i) {
+        bytes = sizeof(value);
+        if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, keyNames[i], RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
+            std::any_of(textKeys.begin(), textKeys.end(), [value](const auto& key) { return key.first == value; })) keys[i] = value;
     }
+    keys = DistinctToolKeys(keys);
+    textModifier = keys[0];
+    plainBoxModifier = keys[1];
+    arrowModifier = keys[2];
+    mosaicModifier = keys[3];
     bytes = sizeof(value);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, colorKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
         value <= 0xffffff) noteColor = value;
