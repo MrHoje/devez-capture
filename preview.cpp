@@ -557,22 +557,28 @@ void PaintStatusBar(HDC dc, HWND window, RECT dirty) {
     struct LegendItem {
         std::wstring label;
         UINT vk;
+        const wchar_t* key;
     };
-    const LegendItem legend[] = {
-        {L"번호 없는 사각형", plainBoxModifier}, {L"스탬프", textModifier}, {L"화살표", arrowModifier}, {L"모자이크", mosaicModifier}};
+    std::vector<LegendItem> legend{{L"번호 없는 사각형", plainBoxModifier, name(plainBoxModifier)},
+                                   {L"스탬프", textModifier, name(textModifier)},
+                                   {L"화살표", arrowModifier, name(arrowModifier)},
+                                   {L"모자이크", mosaicModifier, name(mosaicModifier)}};
+    // A selected stamp or numbered box takes Up/Down as its number, so the legend says so while it is selected.
+    if (selected >= 0 && selected < static_cast<int>(annotations.size()) &&
+        (annotations[selected].tool == Tool::Stamp || (annotations[selected].tool == Tool::Box && !annotations[selected].text.empty())))
+        legend.insert(legend.begin(), {L"번호 변경", 0, L"↑↓"});
     // A held tool key lights its cap, so the tool the next click or drag uses is visible before it starts.
     const bool active = GetActiveWindow() == window;
-    LONG legendWidth = margin * static_cast<LONG>(std::size(legend) - 1);
-    for (const auto& [label, vk] : legend) legendWidth += LegendWidth(dc, strong, bold, label, name(vk), nameGap, keyPad);
+    LONG legendWidth = margin * static_cast<LONG>(legend.size() - 1);
+    for (const auto& [label, vk, key] : legend) legendWidth += LegendWidth(dc, strong, bold, label, key, nameGap, keyPad);
     RECT left{bar.left + margin, bar.top, bar.right - margin, bar.bottom};
     // The legend gives way to the title on a narrow window, since the title carries copy and save results.
     if (left.right - left.left >= legendWidth + UiScale(window, 240)) {
         LONG x = left.right - legendWidth;
         left.right = x - margin;
         const LONG capHeight = UiScale(window, 18), capTop = (bar.top + bar.bottom - capHeight) / 2;
-        for (const auto& [label, vk] : legend) {
-            const wchar_t* key = name(vk);
-            const bool held = active && GetKeyState(static_cast<int>(vk)) < 0;
+        for (const auto& [label, vk, key] : legend) {
+            const bool held = active && vk && GetKeyState(static_cast<int>(vk)) < 0;
             const LONG width = LegendWidth(dc, strong, bold, label, key, nameGap, keyPad);
             RECT text{x, bar.top, x + width, bar.bottom};
             SelectObject(dc, held ? strong : regular);
@@ -2294,6 +2300,23 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         if (wParam == VK_RETURN) {
             OpenEditor();
+            return 0;
+        }
+        // Up/Down renumbers a selected stamp or numbered box; NextStamp then follows the new highest.
+        if ((wParam == VK_UP || wParam == VK_DOWN) && selected >= 0 && adjustment.index < 0 && !editor) {
+            auto& note = annotations[selected];
+            if (note.tool != Tool::Stamp && (note.tool != Tool::Box || note.text.empty())) return 0;
+            const int number = std::max(0, _wtoi(note.text.c_str()) + (wParam == VK_UP ? 1 : -1));
+            if (std::to_wstring(number) == note.text) return 0;
+            // One undo step per run of presses on the same note, like the wheel.
+            if (wheelNote != selected || wheelHistory != history.size()) {
+                history.push_back({Change::Edit, selected, note});
+                wheelNote = selected;
+                wheelHistory = history.size();
+            }
+            note.text = std::to_wstring(number);
+            ScheduleAutoCopy();
+            InvalidateRect(window, nullptr, FALSE);
             return 0;
         }
         if (GetKeyState(VK_CONTROL) >= 0) break;
