@@ -20,6 +20,8 @@
 #include <vector>
 #include <windowsx.h>
 
+void PromptUpdate(HWND owner);
+
 namespace {
 using geometry::DragBounds;
 constexpr wchar_t appName[] = L"Devez Capture";
@@ -39,6 +41,7 @@ constexpr wchar_t runValue[] = L"Devez Capture";
 constexpr UINT updateChecked = WM_APP + 6;
 constexpr UINT updateInstalled = WM_APP + 7;
 constexpr UINT recordingEnded = WM_APP + 8;
+constexpr UINT updateRequested = WM_APP + 9;
 constexpr UINT_PTR updateTimer = 1;
 constexpr COLORREF selectionClear = RGB(255, 0, 255);
 constexpr LONG selectionStroke = 2;
@@ -75,8 +78,15 @@ HANDLE holdStop;  // set to end holdThread, whose low-level hook runs while the 
 std::thread holdThread;
 bool cursorsSwapped;  // system cursors replaced by the selector's while it is still click-through
 std::unique_ptr<UpdateInfo> pendingUpdate;  // newer release found by the last check
-bool manualCheck;
+HWND updateOwner;  // window waiting for a fresh check before it asks to install
+bool checkingUpdate;
 bool installing;
+
+void CheckAppUpdate(UINT result = updateChecked) {
+    if (checkingUpdate) return;
+    checkingUpdate = true;
+    CheckForUpdate(host, result);
+}
 
 RECT VirtualDesktop() {
     const LONG x = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -131,23 +141,6 @@ void Notify(const wchar_t* message, bool failed = true) {
     ShowToast(message, failed);
 }
 
-// Not hidden: hiding the active preview hands activation to the window below and raises it.
-void CloakPreview(BOOL cloak) {
-    if (preview) DwmSetWindowAttribute(preview, DWMWA_CLOAK, &cloak, sizeof(cloak));
-}
-
-// Out of screen copies only; cloaking it before the dim shows would uncover the window behind it undimmed.
-void HidePreviewFromCapture(bool hide) {
-    if (!preview || (hide && !IsWindowVisible(preview))) return;  // a preview closed with X has nothing to hide
-    if (!hide) CloakPreview(FALSE);
-    SetWindowDisplayAffinity(preview, hide ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
-    // The exclusion leaves the DWM shadow and edge in screen copies: an empty window outline on the frozen screen.
-    const DWMNCRENDERINGPOLICY frame = hide ? DWMNCRP_DISABLED : DWMNCRP_USEWINDOWSTYLE;
-    DwmSetWindowAttribute(preview, DWMWA_NCRENDERING_POLICY, &frame, sizeof(frame));
-    // With the policy off, Windows paints its basic-theme caption buttons over the custom title bar.
-    if (!hide) RedrawWindow(preview, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
-}
-
 // The frozen screen lacks the preview, so fading it out would show the old screen over the new preview.
 void DisableFade(HWND window) {
     const BOOL disabled = TRUE;
@@ -155,7 +148,8 @@ void DisableFade(HWND window) {
 }
 
 void RestorePreview() {
-    HidePreviewFromCapture(false);
+    SetPreviewCaptureExcluded(false);
+    CloakPreview(FALSE);
     if (preview && previewWasVisible) ShowWindow(preview, SW_SHOWNOACTIVATE);
 }
 
@@ -169,7 +163,7 @@ void ShowResult(std::unique_ptr<Image> image, POINT anchor) {
     if (!PresentPreview(std::move(image), anchor, instance)) {
         RestorePreview();
         Notify(L"미리보기를 열지 못했습니다");
-    } else HidePreviewFromCapture(false);
+    }
 }
 
 LRESULT CALLBACK HoldClick(int code, WPARAM wParam, LPARAM lParam) {
@@ -509,7 +503,8 @@ LRESULT CALLBACK SelectorProc(HWND window, UINT message, WPARAM wParam, LPARAM l
             // A capture cancelled with Esc or right-click leaves the preview closed instead of bringing it back.
             // Hidden before the frozen screen goes, which would otherwise uncover it for a moment.
             // Undone while still shown under the frozen screen: hiding it cloaked and excluded left its shadow on screen.
-            HidePreviewFromCapture(false);
+            SetPreviewCaptureExcluded(false);
+            CloakPreview(FALSE);
             if (preview) ShowWindow(preview, SW_HIDE);
             CloseSelector();
         }
@@ -530,7 +525,7 @@ void BeginCapture(Mode mode) {
     if (!selector) previewWasVisible = preview && IsWindowVisible(preview);
     CloseSelector();
     // Not hidden: hiding the active preview hands activation to the window below and raises it.
-    HidePreviewFromCapture(true);
+    SetPreviewCaptureExcluded(true);
 
     const auto desktop = VirtualDesktop();
     if (mode == Mode::Screen) {
@@ -711,11 +706,7 @@ bool SetAutoStart(bool enable) {
 }
 
 void CheckUpdateNow() {
-    if (pendingUpdate) StartUpdate(host);
-    else {
-        manualCheck = true;
-        CheckForUpdate(host, updateChecked);
-    }
+    StartUpdate(host);
 }
 
 // Settings dialog in the Windows 11 Settings layout (side menu, pages of cards) with eghisON's colors and rounded fields.
@@ -1385,17 +1376,28 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
         }
         return 0;
     case WM_TIMER:
-        if (wParam == updateTimer && !pendingUpdate) CheckForUpdate(window, updateChecked);
+        // Keep checking after a find: a later release replaces it, so an app several versions behind installs the latest.
+        if (wParam == updateTimer) CheckAppUpdate();
         return 0;
-    case updateChecked: {
+    case updateChecked:
+    case updateRequested: {
         std::unique_ptr<UpdateInfo> found(reinterpret_cast<UpdateInfo*>(lParam));
-        const bool manual = std::exchange(manualCheck, false);
+        checkingUpdate = false;
+        if (message == updateChecked && updateOwner) {
+            CheckAppUpdate(updateRequested);
+            return 0;
+        }
+        const HWND owner = std::exchange(updateOwner, nullptr);
         if (found) {
             pendingUpdate = std::move(found);
             SetUpdateAvailable(true);
-            if (manual) StartUpdate(window);
-        } else if (manual) {
-            Notify(wParam ? L"최신 버전입니다 (v" APP_VERSION L")" : L"업데이트를 확인하지 못했습니다", !wParam);
+            if (owner) PromptUpdate(IsWindow(owner) ? owner : window);
+        } else {
+            if (wParam == 1) {
+                pendingUpdate.reset();
+                SetUpdateAvailable(false);
+            }
+            if (owner) Notify(wParam ? L"최신 버전입니다 (v" APP_VERSION L")" : L"업데이트를 확인하지 못했습니다", !wParam);
         }
         return 0;
     }
@@ -1437,15 +1439,23 @@ void ShowAppMenu(POINT screen) {
     TrayMenu(screen);
 }
 
+// Re-reads version.json first: a release found earlier may already be superseded.
 void StartUpdate(HWND owner) {
+    if (installing || updateOwner) return;
+    updateOwner = owner;
+    CheckAppUpdate(updateRequested);
+}
+
+void PromptUpdate(HWND owner) {
     if (!pendingUpdate || installing) return;
-    std::wstring prompt = L"v" + pendingUpdate->version + L" 업데이트가 있습니다. (현재 v" APP_VERSION L")\n\n";
-    if (!pendingUpdate->notes.empty()) prompt += pendingUpdate->notes + L"\n\n";
+    const auto update = *pendingUpdate;
+    std::wstring prompt = L"v" + update.version + L" 업데이트가 있습니다. (현재 v" APP_VERSION L")\n\n";
+    if (!update.notes.empty()) prompt += update.notes + L"\n\n";
     prompt += L"지금 설치하고 다시 시작할까요? 열린 캡처는 닫힙니다.";
     if (MessageBoxW(owner, prompt.c_str(), appName, MB_YESNO | MB_ICONINFORMATION | MB_TOPMOST) != IDYES) return;
     installing = true;
     Notify(L"업데이트를 내려받습니다", false);
-    InstallUpdate(*pendingUpdate, host, updateInstalled);
+    InstallUpdate(update, host, updateInstalled);
 }
 
 void ShowHelp(HWND owner) {
@@ -1484,7 +1494,7 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     if (!RegisterStartup()) Notify(L"자동 시작을 등록하지 못했습니다");
     if (wcsstr(GetCommandLineW(), L"--updated")) Notify(L"v" APP_VERSION L"로 업데이트했습니다", false);
     if (wcsstr(GetCommandLineW(), L"--update-failed")) Notify(L"업데이트를 설치하지 못했습니다");
-    CheckForUpdate(host, updateChecked);
+    CheckAppUpdate();
     SetTimer(host, updateTimer, 30 * 60 * 1000, nullptr);
 
     MSG message{};

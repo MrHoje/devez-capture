@@ -212,6 +212,45 @@ void CheckMasking() {
     Check(farEdge && std::any_of(farEdge->begin(), farEdge->end(), [](const ReadWord& word) {
         return word.bounds.left > 10000 && word.text.find(L"1234-5678") != std::wstring::npos;
     }), "Windows OCR reaches the far side of a capture wider than one tile");
+
+    Image struck({520, 80});
+    dc = CreateCompatibleDC(nullptr);
+    const auto oldBitmap = dc && struck.bitmap ? SelectObject(dc, struck.bitmap) : nullptr;
+    font = CreateFontW(-17, 0, 0, 0, FW_NORMAL, FALSE, FALSE, TRUE, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, ANTIALIASED_QUALITY, DEFAULT_PITCH, L"Malgun Gothic");
+    if (oldBitmap && font) {
+        auto* pixels = static_cast<DWORD*>(struck.pixels);
+        std::fill_n(pixels, 520 * 40, 0x202020);
+        std::fill_n(pixels + 520 * 40, 520 * 40, 0xf5f5f5);
+        const auto previous = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT);
+        const std::wstring_view label = L"Release 실행 파일 빌드 Windows OCR";
+        SetTextColor(dc, RGB(170, 170, 170));
+        TextOutW(dc, 20, 8, label.data(), static_cast<int>(label.size()));
+        SetTextColor(dc, RGB(30, 30, 30));
+        TextOutW(dc, 20, 48, label.data(), static_cast<int>(label.size()));
+        SelectObject(dc, previous);
+        GdiFlush();
+        SelectObject(dc, oldBitmap);
+        const std::vector<DWORD> originalPixels(pixels, pixels + 520 * 80);
+        const auto struckWords = ReadText(struck, {0, 0, 520, 80});
+        if (struckWords) {
+            std::array<bool, 2> start{}, end{};
+            for (const auto& word : *struckWords) {
+                const int row = word.bounds.top < 40 ? 0 : 1;
+                start[row] |= word.bounds.left >= 18 && word.bounds.left <= 30;
+                end[row] |= word.bounds.left >= 260 && word.text == L"OCR";
+            }
+            Check(start[0] && end[0] && start[1] && end[1],
+                  "OCR recovers struck-through words on light and dark backgrounds");
+        } else Check(false, "read struck-through OCR sample");
+        Check(std::equal(originalPixels.begin(), originalPixels.end(), pixels), "OCR leaves captured pixels unchanged");
+    } else {
+        Check(false, "draw struck-through OCR sample");
+        if (oldBitmap) SelectObject(dc, oldBitmap);
+    }
+    if (font) DeleteObject(font);
+    if (dc) DeleteDC(dc);
 }
 
 void CheckUpdateJson() {
@@ -260,6 +299,8 @@ void CheckOcrOverlay() {
     auto* pixels = static_cast<DWORD*>(image.pixels);
     std::fill_n(pixels, size.cx * size.cy, 0xe8e8e8);
     pixels[16 * size.cx + 19] = 0x202020;  // ink within the first word
+    pixels[11 * size.cx + 10] = 0x1c1c1c;  // dark background outside the recognized lines
+    const std::vector<DWORD> captured(pixels, pixels + size.cx * size.cy);
     const std::array words{ReadWord{{15, 13, 23, 20}, L"한글", 0}, ReadWord{{26, 13, 45, 20}, L"추출", 0},
                            ReadWord{{14, 30, 46, 37}, L"둘째 줄", 1}};
     const auto lines = GroupOcrLines(words);
@@ -267,13 +308,18 @@ void CheckOcrOverlay() {
     PaintOcrOverlay(dc, canvas, size, words, lines, -1, -1);
     GdiFlush();
     const auto at = [&](int x, int y) { return pixels[y * size.cx + x] & 0xffffff; };
-    Check(lines.size() == 2 && lines.front().end == 2 && at(24, 17) == 0xe8e8e8,
-          "words and between-word spacing remain intact in a recognized line");
-    Check(at(19, 16) == 0x202020 && at(10, 11) != 0xe8e8e8, "OCR tint retains captured ink and dims the background");
+    Check(lines.size() == 2 && lines.front().end == 2 && Same(lines.front().bounds, {15, 13, 45, 20}),
+          "OCR groups words and their selection indexes by line");
+    const auto darkBackdrop = at(10, 11), lightBackdrop = at(11, 11);
+    Check(at(19, 16) == 0x202020 && at(24, 16) == 0xe8e8e8 &&
+          darkBackdrop >= 0x434343 && lightBackdrop <= 0x999999,
+          "recognition tints light and dark backgrounds and keeps text lines intact");
+    std::copy(captured.begin(), captured.end(), pixels);
     PaintOcrOverlay(dc, canvas, size, words, lines, 0, 0);
     GdiFlush();
-    Check(at(19, 16) != 0x202020 && at(19, 16) != at(18, 16) && at(32, 16) == 0xe8e8e8,
-          "selection tints only the selected word while keeping its ink visible");
+    Check(at(19, 16) != 0x202020 && at(19, 16) != at(18, 16) && at(32, 16) == 0xe8e8e8 &&
+          at(10, 11) == darkBackdrop && at(11, 11) == lightBackdrop,
+          "selection tints its text range and keeps the backdrop tint stable");
     SelectObject(dc, old);
     DeleteDC(dc);
 }

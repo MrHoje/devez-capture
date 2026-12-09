@@ -172,6 +172,7 @@ struct PaintBitmap {
 };
 
 std::unique_ptr<Image> latest;
+bool captureExcluded;
 std::unique_ptr<Image> fittedView;  // latest shrunk to the fitted canvas; see FittedImage
 DragOutline draftGuide;
 std::vector<Annotation> annotations;
@@ -2806,6 +2807,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         FinishAdjustment(false);
         if (KillTimer(window, autoCopyTimer) && !masking) CopyImage(window, false);
         preview = nullptr;
+        captureExcluded = false;
         latest.reset();
         fittedView.reset();
         ++maskGeneration;
@@ -2983,6 +2985,20 @@ bool RegisterPreview(HINSTANCE instance) {
     return RegisterClassW(&type) != 0;
 }
 
+void CloakPreview(BOOL cloak) {
+    if (preview) DwmSetWindowAttribute(preview, DWMWA_CLOAK, &cloak, sizeof(cloak));
+}
+
+void SetPreviewCaptureExcluded(bool exclude) {
+    if (!preview || captureExcluded == exclude || (exclude && !IsWindowVisible(preview))) return;
+    captureExcluded = exclude;
+    SetWindowDisplayAffinity(preview, exclude ? WDA_EXCLUDEFROMCAPTURE : WDA_NONE);
+    // Display affinity still leaves the DWM outline in screen captures.
+    const DWMNCRENDERINGPOLICY frame = exclude ? DWMNCRP_DISABLED : DWMNCRP_USEWINDOWSTYLE;
+    DwmSetWindowAttribute(preview, DWMWA_NCRENDERING_POLICY, &frame, sizeof(frame));
+    if (!exclude) RedrawWindow(preview, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN);
+}
+
 bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instance) {
     if (!preview) {
         const auto bounds = PreviewBounds(anchor);
@@ -3012,8 +3028,18 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
                    now.wHour, now.wMinute, now.wSecond, now.wMilliseconds);
         autoSavePath = saveFolder + name;
     }
-    ShowWindow(preview, IsIconic(preview) ? SW_RESTORE : SW_SHOW);
+    CloakPreview(TRUE);
+    SetPreviewCaptureExcluded(false);
+    ShowWindow(preview, IsIconic(preview) ? SW_RESTORE : SW_SHOWNOACTIVATE);
     KeepPreviewReachable(preview);
+    // Prepare and paint the complete frame while DWM keeps it off-screen.
+    const auto* shrunk = FittedImage(preview);
+    tabs[activeTab].thumb = MakeThumb(preview, shrunk ? *shrunk : *latest);
+    PostMessageW(preview, previewPresented, 0, 0);
+    RedrawWindow(preview, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+    GdiFlush();
+    DwmFlush();
+    CloakPreview(FALSE);
     // 포그라운드 잠금으로 SetForegroundWindow가 무시되면 창이 뒤에 남으므로 Z순서를 강제로 올리고 입력을 잠시 연결한다.
     SetWindowPos(preview, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
     SetWindowPos(preview, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
@@ -3022,11 +3048,5 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
     const bool attached = foreground && foreground != current && AttachThreadInput(current, foreground, TRUE);
     SetForegroundWindow(preview);
     if (attached) AttachThreadInput(current, foreground, FALSE);
-    // Shrunk once at the final window size, so the first paint reuses it instead of filtering the full image again.
-    const auto* shrunk = FittedImage(preview);
-    tabs[activeTab].thumb = MakeThumb(preview, shrunk ? *shrunk : *latest);
-    // The selector covers this window until the caller returns, so slower work waits for the next message.
-    PostMessageW(preview, previewPresented, 0, 0);
-    RedrawWindow(preview, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
     return true;
 }

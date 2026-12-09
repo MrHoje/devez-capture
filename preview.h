@@ -9,6 +9,8 @@ extern HWND preview;
 inline constexpr UINT previewSaveMessage = WM_APP + 3;
 bool RegisterPreview(HINSTANCE instance);
 bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instance);
+void CloakPreview(BOOL cloak);
+void SetPreviewCaptureExcluded(bool exclude);
 // One color for boxes, stamps and text.
 void ChooseAnnotationColor(HWND owner);
 void SetAnnotationColor(COLORREF color);

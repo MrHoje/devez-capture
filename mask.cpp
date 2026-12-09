@@ -56,17 +56,78 @@ OcrEngine CreateEngine() {
     return engine ? engine : OcrEngine::TryCreateFromUserProfileLanguages();
 }
 
+std::unique_ptr<Image> WithSoftenedStrikethroughs(const Image& source, RECT tile) {
+    // shortcut: single-pixel strokes only, add thickness detection if double strokes need OCR.
+    constexpr LONG minimumLength = 48, seedLength = 8, maxGap = 2;
+    constexpr int tolerance = 3, contrast = 20;
+    const LONG width = tile.right - tile.left;
+    const LONG stride = source.info.bmiHeader.biWidth;
+    const auto* pixels = static_cast<const DWORD*>(source.pixels);
+    const auto* start = pixels + static_cast<size_t>(tile.top) * stride + tile.left;
+    const auto green = [](DWORD pixel) { return static_cast<int>((pixel >> 8) & 0xff); };
+    std::unique_ptr<Image> cleaned;
+    for (LONG y = tile.top + 1; y < tile.bottom - 1; ++y) {
+        const auto* row = pixels + static_cast<size_t>(y) * stride + tile.left;
+        for (LONG left = 0; left <= width - minimumLength;) {
+            const int ink = green(row[left]);
+            const auto sameInk = [&](LONG x) { return std::abs(green(row[x]) - ink) <= tolerance; };
+            LONG right = left + 1;
+            while (right < width && sameInk(right)) ++right;
+            if (right - left >= seedLength) {
+                for (LONG x = right; x < width && x - right <= maxGap; ++x) {
+                    if (sameInk(x)) right = x + 1;
+                }
+                const LONG length = right - left;
+                if (length >= minimumLength) {
+                    for (int polarity : {1, -1}) {
+                        LONG above = 0, below = 0;
+                        for (LONG x = left; x < right; ++x) {
+                            above += polarity * (ink - green(row[x - stride])) >= contrast;
+                            below += polarity * (ink - green(row[x + stride])) >= contrast;
+                        }
+                        // A text strike has both background gaps and glyph strokes above and below it.
+                        if (std::min(above, below) * 100 < length * 35 ||
+                            std::max(above, below) * 100 > length * 94) continue;
+                        if (!cleaned) {
+                            const LONG height = tile.bottom - tile.top;
+                            cleaned = std::make_unique<Image>(SIZE{width, height});
+                            if (!cleaned->pixels) return {};
+                            auto* output = static_cast<DWORD*>(cleaned->pixels);
+                            for (LONG i = 0; i < height; ++i) {
+                                std::copy_n(start + static_cast<size_t>(i) * stride, width, output + static_cast<size_t>(i) * width);
+                            }
+                        }
+                        auto* output = static_cast<DWORD*>(cleaned->pixels) + static_cast<size_t>(y - tile.top) * width;
+                        for (LONG x = left; x < right; ++x) {
+                            if (!sameInk(x)) continue;
+                            const DWORD upper = row[x - stride], lower = row[x + stride];
+                            output[x] = polarity * (green(upper) - green(lower)) >= 0 ? upper : lower;
+                        }
+                        break;
+                    }
+                }
+            }
+            left = right;
+        }
+    }
+    return cleaned;
+}
+
 // The tile of the image in source enlarged scale times, as OCR takes it.
-SoftwareBitmap ScaledBitmap(HDC source, HDC target, RECT tile, LONG scale) {
+SoftwareBitmap ScaledBitmap(HDC source, HDC target, RECT tile, LONG scale, const Image* textSource = nullptr) {
+    const auto cleaned = textSource ? WithSoftenedStrikethroughs(*textSource, tile) : nullptr;
     const SIZE size{(tile.right - tile.left) * scale, (tile.bottom - tile.top) * scale};
     Image scaled(size);
     const auto original = scaled.bitmap ? SelectObject(target, scaled.bitmap) : nullptr;
     if (!original) throw std::bad_alloc();
     SetStretchBltMode(target, HALFTONE);
     SetBrushOrgEx(target, 0, 0, nullptr);
-    const bool drawn = StretchBlt(target, 0, 0, size.cx, size.cy, source, tile.left, tile.top,
+    const auto previousSource = cleaned ? SelectObject(source, cleaned->bitmap) : nullptr;
+    const bool drawn = StretchBlt(target, 0, 0, size.cx, size.cy, source,
+                                  previousSource ? 0 : tile.left, previousSource ? 0 : tile.top,
                                   tile.right - tile.left, tile.bottom - tile.top, SRCCOPY) != FALSE;
     GdiFlush();
+    if (previousSource) SelectObject(source, previousSource);
     SelectObject(target, original);
     if (!drawn) throw std::bad_alloc();
 
@@ -199,7 +260,7 @@ std::optional<std::vector<ReadWord>> RecognizeText(const Image& image, RECT area
                 InflateRect(&tile, overlap, overlap);
                 IntersectRect(&tile, &tile, &area);
                 const LONG scale = std::max(tile.right - tile.left, tile.bottom - tile.top) * 2 <= limit ? 2 : 1;
-                for (const auto& line : engine.RecognizeAsync(ScaledBitmap(source, target, tile, scale)).get().Lines()) {
+                for (const auto& line : engine.RecognizeAsync(ScaledBitmap(source, target, tile, scale, &image)).get().Lines()) {
                     const size_t first = words.size();
                     LONG top = LONG_MAX, bottom = LONG_MIN;
                     for (const auto& word : line.Words()) {

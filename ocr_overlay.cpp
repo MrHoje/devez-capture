@@ -37,7 +37,7 @@ void PaintOcrOverlay(HDC dc, RECT canvas, SIZE source, std::span<const ReadWord>
                 ExcludeClipRect(dc, band.left, band.top, band.right, band.bottom);
             }
             SetPixelV(tint, 0, 0, RGB(96, 96, 96));
-            blend(canvas, 76);
+            blend(canvas, 153);
             RestoreDC(dc, backdrop);
         }
         if (anchor >= 0 && focus >= 0) {
