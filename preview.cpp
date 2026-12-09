@@ -42,6 +42,7 @@ constexpr UINT_PTR maximizeButton = 21;
 constexpr UINT_PTR closeButton = 22;
 constexpr UINT_PTR settingsButton = 23;
 constexpr UINT_PTR updateButton = 24;
+constexpr UINT_PTR ocrButton = 25;
 constexpr wchar_t strokeKey[] = L"BorderThickness";
 constexpr wchar_t fontKey[] = L"TextSize";
 constexpr wchar_t stampKey[] = L"StampSize";
@@ -285,7 +286,8 @@ HFONT editorFont;
 RECT savedBounds;
 std::array<HWND, 3> captionButtons{};  // minimize, maximize, close
 constexpr int captionCount = 3;
-std::array<HWND, 2> toolButtons{};  // update, settings: left of the caption buttons past a divider
+constexpr int minPreviewWidth = 320;
+std::array<HWND, 3> toolButtons{};  // update, text extraction, settings
 bool updateAvailable;
 constexpr int updateWidth = 88;  // icon plus the "업데이트" label
 std::array<RECT, 2> rotateButtons{};  // turn left, turn right: where the status bar last drew them, empty when hidden
@@ -356,7 +358,7 @@ LONG DividerLeft(HWND window) {
 
 // Left edge of everything on the right of the title bar; the title and the drag area stop here.
 LONG ControlsLeft(HWND window) {
-    return DividerLeft(window) - UiScale(window, 40) - (updateAvailable ? UiScale(window, updateWidth) : 0);
+    return DividerLeft(window) - 2 * UiScale(window, 40) - (updateAvailable ? UiScale(window, updateWidth) : 0);
 }
 
 void PositionCaptionButtons(HWND window) {
@@ -367,10 +369,12 @@ void PositionCaptionButtons(HWND window) {
                                             0, width, top.bottom, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     }
     const LONG divider = DividerLeft(window);
-    if (toolButtons[1]) SetWindowPos(toolButtons[1], nullptr, divider - width, 0, width, top.bottom,
+    if (toolButtons[2]) SetWindowPos(toolButtons[2], nullptr, divider - width, 0, width, top.bottom,
+                                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (toolButtons[1]) SetWindowPos(toolButtons[1], nullptr, divider - 2 * width, 0, width, top.bottom,
                                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
     const int update = UiScale(window, updateWidth);
-    if (toolButtons[0]) SetWindowPos(toolButtons[0], nullptr, divider - width - update, 0, update, top.bottom,
+    if (toolButtons[0]) SetWindowPos(toolButtons[0], nullptr, divider - 2 * width - update, 0, update, top.bottom,
                                      SWP_NOZORDER | SWP_NOACTIVATE | (updateAvailable ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     if (captionButtons[1]) SetWindowTextW(captionButtons[1], IsZoomed(window) ? L"이전 크기로" : L"최대화");
 }
@@ -1189,10 +1193,22 @@ void RefreshHeldKey(UINT message, WPARAM key, LPARAM flags) {
     InvalidateRect(preview, &status, FALSE);
 }
 
+void SetOcrPhase(HWND window, OcrPhase phase) {
+    const bool wasActive = ocrPhase != OcrPhase::Off;
+    const bool active = phase != OcrPhase::Off;
+    ocrPhase = phase;
+    if (wasActive != active) {
+        if (const auto button = GetDlgItem(window, ocrButton)) {
+            SetWindowTextW(button, active ? L"추출 종료" : L"글자 추출");
+            InvalidateRect(button, nullptr, FALSE);
+        }
+    }
+}
+
 void CloseOcrText() {
     if (ocrPhase == OcrPhase::Off) return;
     ++ocrRequest;
-    ocrPhase = OcrPhase::Off;
+    SetOcrPhase(preview, OcrPhase::Off);
     ocrWords.clear();
     ocrLines.clear();
     ocrAnchor = ocrFocus = -1;
@@ -1266,7 +1282,7 @@ void CopyOcrText(HWND window) {
 void ReadEntireCapture(HWND window) {
     if (!latest) return;
     if (masking) {
-        ocrPhase = OcrPhase::WaitForMask;
+        SetOcrPhase(window, OcrPhase::WaitForMask);
         SetTitle(window, L"개인정보 가림 후 글자를 읽습니다…");
         return;
     }
@@ -1277,7 +1293,7 @@ void ReadEntireCapture(HWND window) {
         SetTitle(window, L"글자 읽기 실패");
         return;
     }
-    ocrPhase = OcrPhase::Reading;
+    SetOcrPhase(window, OcrPhase::Reading);
     try {
         std::thread([composed, request = ++ocrRequest, window] {
             const auto size = ImageSize(*composed);
@@ -1290,6 +1306,15 @@ void ReadEntireCapture(HWND window) {
         return;
     }
     SetTitle(window, L"글자 읽는 중…");
+}
+
+void ToggleOcr(HWND window) {
+    if (ocrPhase != OcrPhase::Off) {
+        CloseOcrText();
+        SetTitle(window);
+    } else if (!editor && draft.tool == Tool::None && adjustment.index < 0 && !panning && pressedTab < 0) {
+        ReadEntireCapture(window);
+    }
 }
 
 LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
@@ -1527,12 +1552,16 @@ RECT PreviewBounds(POINT anchor) {
 void KeepPreviewReachable(HWND window) {
     RECT bounds{};
     if (IsIconic(window) || IsZoomed(window) || !GetWindowRect(window, &bounds)) return;
-    const RECT controls{std::max(bounds.left, bounds.right - 3 * UiScale(window, 40)), bounds.top,
+    const RECT controls{std::max(bounds.left, bounds.left + ControlsLeft(window)), bounds.top,
                         bounds.right, bounds.top + UiScale(window, 32)};
     const auto work = MonitorWorkArea(MonitorFromRect(&controls, MONITOR_DEFAULTTONEAREST));
+    const LONG minimum = std::min<LONG>(UiScale(window, minPreviewWidth), work.right - work.left);
     RECT visible{};
-    if (IntersectRect(&visible, &controls, &work) && EqualRect(&visible, &controls)) return;
-    const auto fitted = geometry::FitWorkArea(bounds, work);
+    if (bounds.right - bounds.left >= minimum &&
+        IntersectRect(&visible, &controls, &work) && EqualRect(&visible, &controls)) return;
+    RECT requested = bounds;
+    requested.right = std::max(requested.right, requested.left + minimum);
+    const auto fitted = geometry::FitWorkArea(requested, work);
     if (!EqualRect(&bounds, &fitted)) {
         SetWindowPos(window, nullptr, fitted.left, fitted.top, fitted.right - fitted.left, fitted.bottom - fitted.top,
                      SWP_NOACTIVATE | SWP_NOZORDER);
@@ -2121,7 +2150,9 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         captionButtons = {MakeControl(window, minimizeButton, L"최소화"),
                           MakeControl(window, maximizeButton, L"최대화"),
                           MakeControl(window, closeButton, L"닫기")};
-        toolButtons = {MakeControl(window, updateButton, L"업데이트"), MakeControl(window, settingsButton, L"설정")};
+        toolButtons = {MakeControl(window, updateButton, L"업데이트"),
+                       MakeControl(window, ocrButton, L"글자 추출"),
+                       MakeControl(window, settingsButton, L"설정")};
         {
             // The client covers the whole frame, so DWM must draw the Windows 11 corners, border and shadow
             // (the shadow comes from the one-pixel extended frame set in WM_SIZE).
@@ -2146,7 +2177,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case WM_GETMINMAXINFO: {
         DefWindowProcW(window, message, wParam, lParam);
         auto& limits = *reinterpret_cast<MINMAXINFO*>(lParam);
-        limits.ptMinTrackSize.x = std::max<LONG>(limits.ptMinTrackSize.x, UiScale(window, 230));
+        limits.ptMinTrackSize.x = std::max<LONG>(limits.ptMinTrackSize.x, UiScale(window, minPreviewWidth));
         limits.ptMinTrackSize.y = std::max<LONG>(limits.ptMinTrackSize.y, UiScale(window, 200));  // header and status bar plus some image
         return 0;
     }
@@ -2186,8 +2217,10 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                           item.CtlID == closeButton ? ControlIcon::Close :
                           item.CtlID == settingsButton ? ControlIcon::Settings :
                           item.CtlID == updateButton ? ControlIcon::Update :
+                          item.CtlID == ocrButton ? ControlIcon::ExtractText :
                           IsZoomed(window) ? ControlIcon::Restore : ControlIcon::Maximize;
-        DrawControlIcon(item.hDC, item.rcItem, icon, hot, (item.itemState & ODS_SELECTED) != 0, GetDpiForWindow(window));
+        const bool pressed = (item.itemState & ODS_SELECTED) || (item.CtlID == ocrButton && ocrPhase != OcrPhase::Off);
+        DrawControlIcon(item.hDC, item.rcItem, icon, hot, pressed, GetDpiForWindow(window));
         return TRUE;
     }
     case WM_COMMAND:
@@ -2199,6 +2232,11 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                 SetFocus(window);
                 return 0;
             case closeButton: ShowWindow(window, SW_HIDE); return 0;  // keep the capture; reopen from the tray menu
+            case ocrButton:
+                FinishEditor(true);
+                SetFocus(window);
+                ToggleOcr(window);
+                return 0;
             case settingsButton: {
                 RECT button{};
                 GetWindowRect(reinterpret_cast<HWND>(lParam), &button);
@@ -2580,12 +2618,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         const bool control = GetKeyState(VK_CONTROL) < 0;
         if (wParam == ocrModifier && !control && GetKeyState(VK_MENU) >= 0 && GetKeyState(VK_SHIFT) >= 0) {
             if (lParam & (1 << 30)) return 0;
-            if (ocrPhase != OcrPhase::Off) {
-                CloseOcrText();
-                SetTitle(window);
-            } else if (!editor && draft.tool == Tool::None && adjustment.index < 0 && !panning && pressedTab < 0) {
-                ReadEntireCapture(window);
-            }
+            ToggleOcr(window);
             return 0;
         }
         if (ocrPhase != OcrPhase::Off) {
@@ -2698,7 +2731,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         else {
             ocrWords = std::move(*words);
             ocrLines = GroupOcrLines(ocrWords);
-            ocrPhase = OcrPhase::Selecting;
+            SetOcrPhase(window, OcrPhase::Selecting);
             ocrAnchor = ocrFocus = -1;
             std::wstring key;
             for (const auto& [vk, label] : textKeys) if (vk == ocrModifier) key = label;

@@ -4,7 +4,7 @@
 #include <string>
 #include <string_view>
 
-enum class ControlIcon { Minimize, Maximize, Restore, Close, Settings, Update };
+enum class ControlIcon { Minimize, Maximize, Restore, Close, Settings, Update, ExtractText };
 struct Image;
 
 void LoadAppFont(HINSTANCE instance);

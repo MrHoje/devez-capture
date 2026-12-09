@@ -398,13 +398,16 @@ void DrawControlIcon(HDC dc, RECT bounds, ControlIcon icon, bool hot, bool press
     const float height = float(bounds.bottom - bounds.top);
     // Caption buttons follow the Windows 11 glyphs: flat fill, 10px pixel-aligned 1px strokes.
     graphics.SetSmoothingMode(SmoothingModeNone);
+    const bool extracting = icon == ControlIcon::ExtractText && pressed;
     const SolidBrush fill(icon == ControlIcon::Close && (hot || pressed) ? Color(255, 196, 43, 28) :
+                          extracting ? Color(255, 222, 237, 252) :
                           pressed ? Color(255, 218, 218, 218) : hot ? Color(255, 229, 229, 229) : Color(255, 243, 243, 243));
     graphics.FillRectangle(&fill, INT(bounds.left), INT(bounds.top), INT(width), INT(height));
     const INT stroke = std::max(1, INT(scale + 0.5f));
     const INT half = INT(5 * scale + 0.5f);
     const INT cx = bounds.left + INT(width) / 2, cy = bounds.top + INT(height) / 2;
-    const SolidBrush ink(icon == ControlIcon::Close && (hot || pressed) ? Color(255, 255, 255, 255) : Color(255, 27, 27, 27));
+    const SolidBrush ink(icon == ControlIcon::Close && (hot || pressed) ? Color(255, 255, 255, 255) :
+                         extracting ? Color(255, 0, 103, 192) : Color(255, 27, 27, 27));
     const auto frame = [&](INT left, INT top, INT size) {
         graphics.FillRectangle(&ink, left, top, size, stroke);
         graphics.FillRectangle(&ink, left, top + size - stroke, size, stroke);
@@ -412,6 +415,22 @@ void DrawControlIcon(HDC dc, RECT bounds, ControlIcon icon, bool hot, bool press
         graphics.FillRectangle(&ink, left + size - stroke, top, stroke, size);
     };
     switch (icon) {
+    case ControlIcon::ExtractText: {
+        const INT radius = std::max(3, MulDiv(7, dpi, 96)), corner = std::max(1, MulDiv(4, dpi, 96));
+        for (const INT x : {-1, 1}) {
+            const INT side = cx + x * radius;
+            for (const INT y : {-1, 1}) {
+                const INT edge = cy + y * radius;
+                graphics.FillRectangle(&ink, x < 0 ? side : side - corner, y < 0 ? edge : edge - stroke, corner, stroke);
+                graphics.FillRectangle(&ink, x < 0 ? side : side - stroke, y < 0 ? edge : edge - corner, stroke, corner);
+            }
+        }
+        const INT line = std::max(2, MulDiv(4, dpi, 96)), gap = std::max(stroke + 1, MulDiv(3, dpi, 96));
+        graphics.FillRectangle(&ink, cx - line, cy - gap, 2 * line, stroke);
+        graphics.FillRectangle(&ink, cx - line, cy, 2 * line, stroke);
+        graphics.FillRectangle(&ink, cx - line, cy + gap, line + stroke, stroke);
+        break;
+    }
     case ControlIcon::Minimize: graphics.FillRectangle(&ink, cx - half, cy, 2 * half, stroke); break;
     case ControlIcon::Maximize: frame(cx - half, cy - half, 2 * half); break;
     case ControlIcon::Restore: {

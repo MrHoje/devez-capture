@@ -278,12 +278,33 @@ void CheckOcrOverlay() {
     DeleteDC(dc);
 }
 
+void CheckOcrControlIcon() {
+    const RECT bounds{0, 0, 40, 36};
+    Image image({bounds.right, bounds.bottom});
+    const HDC dc = CreateCompatibleDC(nullptr);
+    const auto original = dc && image.bitmap ? SelectObject(dc, image.bitmap) : nullptr;
+    if (!original) {
+        if (dc) DeleteDC(dc);
+        Check(false, "allocate OCR icon test surface");
+        return;
+    }
+    DrawControlIcon(dc, bounds, ControlIcon::ExtractText, false, false, 96);
+    const auto idle = GetPixel(dc, 20, 18);
+    Check(idle != GetPixel(dc, 1, 1) && idle != CLR_INVALID, "OCR icon has visible ink");
+    DrawControlIcon(dc, bounds, ControlIcon::ExtractText, false, true, 96);
+    const auto active = GetPixel(dc, 20, 18);
+    Check(active != idle && active != CLR_INVALID && active != GetPixel(dc, 1, 1), "active OCR icon changes color");
+    SelectObject(dc, original);
+    DeleteDC(dc);
+}
+
 int main(int argc, char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (argc == 2 && std::string_view(argv[1]) == "--ocr") {
         LoadAppFont(GetModuleHandleW(nullptr));
         CheckMasking();
         CheckOcrOverlay();
+        CheckOcrControlIcon();
         CheckUpdateHash();
         ReleaseAppFont();
         return passed ? 0 : 1;
@@ -293,6 +314,7 @@ int main(int argc, char** argv) {
     CheckUpdateHash();
     LoadAppFont(GetModuleHandleW(nullptr));
     CheckOcrOverlay();
+    CheckOcrControlIcon();
     CheckPngAndIcon();
     CheckStampInk();
     CheckMasking();
