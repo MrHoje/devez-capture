@@ -1835,14 +1835,20 @@ void CombineTabs(HWND window, int left, int right) {
 void ShowTabMenu(HWND window, POINT point, int tab) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
-    enum : UINT { save = 1, copy, close };
+    enum : UINT { save = 1, copy, close, closeAll };
     AppendMenuW(menu, MF_STRING, save, L"저장\tCtrl+S");
     AppendMenuW(menu, MF_STRING, copy, L"복사\tCtrl+C");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, close, L"닫기");
+    AppendMenuW(menu, MF_STRING, close, L"지우기");
+    AppendMenuW(menu, MF_STRING, closeAll, L"모두 지우기");
     ClientToScreen(window, &point);
     const UINT command = TrackAppMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, point, window);
     DestroyMenu(menu);
+    // No captures left means no preview, the same as closing the last one.
+    if (command == closeAll) {
+        DestroyWindow(window);
+        return;
+    }
     // Closing another tab leaves the shown one; save and copy act on the shown image, so they switch first.
     if (command == close && tab != activeTab) {
         tabs.erase(tabs.begin() + tab);
