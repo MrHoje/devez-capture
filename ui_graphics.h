@@ -11,8 +11,6 @@ void LoadAppFont(HINSTANCE instance);
 void ReleaseAppFont();
 // Annotations keep grayscale AA: ClearType fringes would be baked into saved PNGs.
 HFONT AppFont(int height, DWORD quality = ANTIALIASED_QUALITY);
-// Pretendard Medium in ClearType for text read in a window: Regular looks blurred under ClearType.
-HFONT ReadingFont(int height);
 // TrackPopupMenu with the items drawn in Pretendard; owner gets the menu's draw messages while it is open.
 UINT TrackAppMenu(HMENU menu, UINT flags, POINT screen, HWND owner);
 void DrawStamp(HDC dc, RECT bounds, std::wstring_view number, COLORREF color);

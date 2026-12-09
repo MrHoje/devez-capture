@@ -1,8 +1,6 @@
 #include "update.h"
 #include "version.h"
 #include "integrity.h"
-#include "ocr_hash.h"
-#include "ocr_runtime.h"
 
 #include <objbase.h>
 #include <winhttp.h>
@@ -12,7 +10,6 @@
 #include <cwctype>
 #include <fstream>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <thread>
 
@@ -90,30 +87,6 @@ bool DownloadVerified(const std::wstring& url, const std::wstring& sha, const st
     return data && !data->empty() && Sha256Hex(*data) == sha && SaveFile(path, *data);
 }
 
-void RepairCurrentOcr(const UpdateInfo& info) {
-    const auto sha = NormalizedSha(info.ocrSha256);
-    if (info.version != APP_VERSION || sha != DEVEZ_OCR_SHA256 || info.ocrUrl.empty()) return;
-
-    static std::mutex mutex;
-    const std::unique_lock lock(mutex, std::try_to_lock);
-    if (!lock.owns_lock()) return;
-    wchar_t executable[MAX_PATH * 2]{};
-    const auto length = GetModuleFileNameW(nullptr, executable, std::size(executable));
-    if (!length || length >= std::size(executable)) return;
-    const auto target = std::filesystem::path(executable).parent_path() / ocrPackageFile;
-    if (MatchesSha256(target, sha)) return;
-
-    GUID id{};
-    wchar_t suffix[40]{};
-    if (FAILED(CoCreateGuid(&id)) || !StringFromGUID2(id, suffix, std::size(suffix))) return;
-    const auto stage = target.wstring() + suffix + L".tmp";
-    if (DownloadVerified(info.ocrUrl, sha, stage)) {
-        const auto attributes = GetFileAttributesW(target.c_str());
-        if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-            MoveFileExW(stage.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
-    }
-    DeleteFileW(stage.c_str());
-}
 }
 
 std::wstring JsonString(std::wstring_view json, std::wstring_view key) {
@@ -167,20 +140,9 @@ void CheckForUpdate(HWND receiver, UINT message) {
             info->url = JsonString(json, L"url");
             info->sha256 = JsonString(json, L"sha256");
             info->notes = JsonString(json, L"notes");
-            info->appUrl = JsonString(json, L"appUrl");
-            info->appSha256 = JsonString(json, L"appSha256");
-            info->ocrUrl = JsonString(json, L"ocrUrl");
-            info->ocrSha256 = JsonString(json, L"ocrSha256");
         }
         if (info->version.empty() || info->url.empty()) PostMessageW(receiver, message, 0, 0);
-        else if (!NewerVersion(info->version, APP_VERSION)) {
-            PostMessageW(receiver, message, 1, 0);
-            try {
-                RepairCurrentOcr(*info);
-            } catch (const std::exception&) {
-                // The next version check can retry while Windows OCR stays available.
-            }
-        }
+        else if (!NewerVersion(info->version, APP_VERSION)) PostMessageW(receiver, message, 1, 0);
         else if (PostMessageW(receiver, message, 2, reinterpret_cast<LPARAM>(info.get()))) info.release();
     }).detach();
 }
@@ -199,67 +161,32 @@ void InstallUpdate(const UpdateInfo& info, HWND receiver, UINT message) {
         }
         const std::wstring base = std::wstring(temp) + L"DevezCapture-update-" + suffix;
         const auto fresh = base + L".exe";
-        const auto freshOcr = base + L".ocr";
         const auto script = base + L".ps1";
-        const bool appFields = !info.appUrl.empty() || !info.appSha256.empty();
-        const auto& appUrl = appFields ? info.appUrl : info.url;
-        const auto appSha = NormalizedSha(appFields ? info.appSha256 : info.sha256);
-        const bool split = !info.ocrUrl.empty() || !info.ocrSha256.empty();
-        const auto ocrSha = NormalizedSha(info.ocrSha256);
-        const auto ocrPath = (std::filesystem::path(current).parent_path() / ocrPackageFile).wstring();
-        bool ready = !appUrl.empty() && !appSha.empty() && (!split || (!ocrSha.empty() && !info.ocrUrl.empty()));
-        bool replaceOcr = false;
-        if (ready && split) {
-            replaceOcr = !MatchesSha256(std::filesystem::path(ocrPath), ocrSha);
-            if (replaceOcr) ready = DownloadVerified(info.ocrUrl, ocrSha, freshOcr);
-        }
-        if (ready) ready = DownloadVerified(appUrl, appSha, fresh);
+        const auto appSha = NormalizedSha(info.sha256);
+        bool ready = DownloadVerified(info.url, appSha, fresh);
         if (ready) {
             // Stage on the install volume so a failed copy leaves the running version intact.
             const std::wstring body =
                 L"$src = " + Quoted(fresh) + L"\r\n$dst = " + Quoted(current) + L"\r\n"
-                L"$ocrSrc = " + Quoted(replaceOcr ? freshOcr : L"") + L"\r\n"
-                L"$ocrDst = " + Quoted(ocrPath) + L"\r\n"
-                L"$ocrSha = " + Quoted(split ? ocrSha : L"") + L"\r\n"
                 L"$appSha = " + Quoted(appSha) + L"\r\n"
                 L"$stage = $dst + '.' + [guid]::NewGuid().ToString('N') + '.tmp'\r\n"
                 L"$backup = $stage + '.bak'\r\n"
-                L"$ocrStage = $stage + '.ocr'\r\n$ocrBackup = $ocrStage + '.bak'\r\n"
-                L"$ok = $false\r\n$ocrApplied = $false\r\n"
+                L"$ok = $false\r\n"
                 L"try {\r\n"
                 L"    [IO.File]::Copy($src, $stage)\r\n"
                 L"    if ((Get-FileHash -LiteralPath $stage -Algorithm SHA256 -ErrorAction Stop).Hash -ne $appSha) { throw 'App hash mismatch' }\r\n"
-                L"    if ($ocrSrc) { [IO.File]::Copy($ocrSrc, $ocrStage) }\r\n"
-                L"    if ($ocrSha) {\r\n"
-                L"        if ([IO.File]::Exists($ocrDst) -and ([IO.File]::GetAttributes($ocrDst) -band [IO.FileAttributes]::ReparsePoint)) { throw 'Invalid OCR path' }\r\n"
-                L"        $ocrFile = if ($ocrSrc) { $ocrStage } else { $ocrDst }\r\n"
-                L"        if ((Get-FileHash -LiteralPath $ocrFile -Algorithm SHA256 -ErrorAction Stop).Hash -ne $ocrSha) { throw 'OCR hash mismatch' }\r\n"
-                L"    }\r\n"
                 L"    Wait-Process -Id " + std::to_wstring(GetCurrentProcessId()) + L" -Timeout 15 -ErrorAction SilentlyContinue\r\n"
                 L"    for ($i = 0; $i -lt 30; $i++) {\r\n"
                 L"        try {\r\n"
-                L"            if ($ocrSrc -and !$ocrApplied) {\r\n"
-                L"                if ([IO.File]::Exists($ocrDst)) { [IO.File]::Replace($ocrStage, $ocrDst, $ocrBackup, $true) }\r\n"
-                L"                else { [IO.File]::Move($ocrStage, $ocrDst) }\r\n"
-                L"                $ocrApplied = $true\r\n"
-                L"            }\r\n"
                 L"            [IO.File]::Replace($stage, $dst, $backup, $true); $ok = $true; break\r\n"
                 L"        } catch {\r\n"
                 L"            if (![IO.File]::Exists($dst) -and [IO.File]::Exists($backup)) { [IO.File]::Move($backup, $dst) }\r\n"
-                L"            if (![IO.File]::Exists($ocrDst) -and [IO.File]::Exists($ocrBackup)) { [IO.File]::Move($ocrBackup, $ocrDst) }\r\n"
                 L"            Start-Sleep -Milliseconds 500\r\n"
                 L"        }\r\n"
                 L"    }\r\n"
                 L"} catch { } finally {\r\n"
-                L"    if (!$ok -and $ocrApplied) {\r\n"
-                L"        try {\r\n"
-                L"            if ([IO.File]::Exists($ocrBackup)) { [IO.File]::Replace($ocrBackup, $ocrDst, $ocrStage, $true) }\r\n"
-                L"            else { [IO.File]::Delete($ocrDst) }\r\n"
-                L"        } catch { }\r\n"
-                L"    }\r\n"
-                L"    Remove-Item -LiteralPath $src, $stage, $ocrStage, $PSCommandPath -ErrorAction SilentlyContinue\r\n"
-                L"    if ($ocrSrc) { Remove-Item -LiteralPath $ocrSrc -ErrorAction SilentlyContinue }\r\n"
-                L"    if ($ok) { Remove-Item -LiteralPath $backup, $ocrBackup -ErrorAction SilentlyContinue }\r\n"
+                L"    Remove-Item -LiteralPath $src, $stage, $PSCommandPath -ErrorAction SilentlyContinue\r\n"
+                L"    if ($ok) { Remove-Item -LiteralPath $backup -ErrorAction SilentlyContinue }\r\n"
                 L"}\r\n"
                 L"if ($ok) { Start-Process -FilePath $dst -ArgumentList '--updated' -WindowStyle Hidden }\r\n"
                 L"else { Start-Process -FilePath $dst -ArgumentList '--update-failed' -WindowStyle Hidden }\r\n";
@@ -280,7 +207,6 @@ void InstallUpdate(const UpdateInfo& info, HWND receiver, UINT message) {
         }
         if (!ready) {
             DeleteFileW(fresh.c_str());
-            DeleteFileW(freshOcr.c_str());
             DeleteFileW(script.c_str());
         }
         PostMessageW(receiver, message, ready, 0);

@@ -184,28 +184,40 @@ std::optional<std::vector<ReadWord>> RecognizeText(const Image& image, RECT area
     if (!engine) return std::nullopt;
     const RECT bounds{0, 0, image.info.bmiHeader.biWidth, -image.info.bmiHeader.biHeight};
     if (!IntersectRect(&area, &area, &bounds)) return std::vector<ReadWord>{};
-    // shortcut: an area past OCR's size limit is cut to it; tile it like Recognize if selections that big come up.
     const LONG limit = static_cast<LONG>(OcrEngine::MaxImageDimension());
-    area.right = std::min(area.right, area.left + limit);
-    area.bottom = std::min(area.bottom, area.top + limit);
-    const LONG scale = std::max(area.right - area.left, area.bottom - area.top) * 2 <= limit ? 2 : 1;
+    constexpr LONG overlap = 32;
+    if (limit <= overlap * 2) return std::nullopt;
+    const auto step = [limit](LONG size) { return size <= limit ? size : limit - overlap * 2; };
+    const LONG stepX = step(area.right - area.left), stepY = step(area.bottom - area.top);
     std::vector<ReadWord> words;
     const bool read = WithImageDC(image, [&](HDC source, HDC target) {
         int number = 0;
-        for (const auto& line : engine.RecognizeAsync(ScaledBitmap(source, target, area, scale)).get().Lines()) {
-            const size_t first = words.size();
-            LONG top = LONG_MAX, bottom = LONG_MIN;
-            for (const auto& word : line.Words()) {
-                words.push_back({ImageBox(word.BoundingRect(), area, scale), std::wstring(word.Text()), number});
-                top = std::min(top, words.back().bounds.top);
-                bottom = std::max(bottom, words.back().bounds.bottom);
+        for (LONG y = area.top; y < area.bottom; y += stepY) {
+            for (LONG x = area.left; x < area.right; x += stepX) {
+                const RECT core{x, y, std::min(x + stepX, area.right), std::min(y + stepY, area.bottom)};
+                auto tile = core;
+                InflateRect(&tile, overlap, overlap);
+                IntersectRect(&tile, &tile, &area);
+                const LONG scale = std::max(tile.right - tile.left, tile.bottom - tile.top) * 2 <= limit ? 2 : 1;
+                for (const auto& line : engine.RecognizeAsync(ScaledBitmap(source, target, tile, scale)).get().Lines()) {
+                    const size_t first = words.size();
+                    LONG top = LONG_MAX, bottom = LONG_MIN;
+                    for (const auto& word : line.Words()) {
+                        const auto box = ImageBox(word.BoundingRect(), tile, scale);
+                        const POINT center{(box.left + box.right) / 2, (box.top + box.bottom) / 2};
+                        // Each overlapped word belongs to the tile containing its center.
+                        if (!PtInRect(&core, center)) continue;
+                        words.push_back({box, std::wstring(word.Text()), number});
+                        top = std::min(top, box.top);
+                        bottom = std::max(bottom, box.bottom);
+                    }
+                    for (size_t i = first; i < words.size(); ++i) {
+                        words[i].bounds.top = top;
+                        words[i].bounds.bottom = bottom;
+                    }
+                    ++number;
+                }
             }
-            // One height for the whole line, so it reads and highlights as a single band.
-            for (size_t i = first; i < words.size(); ++i) {
-                words[i].bounds.top = top;
-                words[i].bounds.bottom = bottom;
-            }
-            ++number;
         }
     });
     if (!read) return std::nullopt;

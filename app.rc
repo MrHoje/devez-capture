@@ -3,7 +3,6 @@
 #include "resource.h"
 
 IDR_PRETENDARD RCDATA "assets/Pretendard-Regular.ttf"
-IDR_PRETENDARD_MEDIUM RCDATA "assets/Pretendard-Medium.ttf"
 IDI_CAPTURE ICON "assets/DevezCapture.ico"
 
 // Controls are created and laid out in pixels by SettingsProc; the template only gives the window.

@@ -2,7 +2,7 @@
 #include "drag_outline.h"
 #include "geometry.h"
 #include "mask.h"
-#include "ocr_onnx.h"
+#include "ocr_overlay.h"
 #include "ui_graphics.h"
 #include "resource.h"
 
@@ -65,20 +65,21 @@ constexpr UINT maskFound = WM_APP + 5;
 constexpr UINT previewPresented = WM_APP + 6;
 constexpr UINT ocrFound = WM_APP + 7;
 
-// Ocr is only ever a draft: its drag reads text and leaves no note.
-enum class Tool { None, Box, Text, Stamp, Mask, Arrow, Mosaic, Ocr };
+enum class Tool { None, Box, Text, Stamp, Mask, Arrow, Mosaic };
 
 struct OcrResult {
     unsigned request;
-    RECT area;  // image pixels read
-    CaptureText text;
+    std::optional<std::vector<ReadWord>> words;
 };
-unsigned ocrRequest;  // only the latest drag's result shows; leaving the capture raises it too
-// Words read from the shown capture, drawn over the text they came from to select and copy.
+unsigned ocrRequest;  // cancelling or changing captures invalidates an in-flight result
+enum class OcrPhase { Off, WaitForMask, Reading, Selecting };
+OcrPhase ocrPhase;
 std::vector<ReadWord> ocrWords;
-RECT ocrArea;  // image pixels; a drag inside selects words, a click outside closes them
+std::vector<OcrLine> ocrLines;
 int ocrAnchor = -1, ocrFocus = -1;  // the selection runs between these word indexes; -1 is none
 bool ocrSelecting;
+void ReadEntireCapture(HWND window);
+void CloseOcrText();
 
 struct MaskResult {
     unsigned generation;
@@ -231,9 +232,9 @@ UINT ocrModifier = 'T';
 // Stamp, plain box, arrow, mosaic and text reading, in the order the registry values are read.
 constexpr std::array<UINT, 5> defaultToolKeys{VK_MENU, VK_CONTROL, VK_SHIFT, 'M', 'T'};
 
-// A key that repeats an earlier one takes the first default still free, so one held key never means two tools.
+// Held tools keep their existing keys. The last key starts OCR on its own.
 constexpr std::array<UINT, 5> DistinctToolKeys(std::array<UINT, 5> keys) {
-    for (size_t i = 1; i < keys.size(); ++i) {
+    for (size_t i = 1; i + 1 < keys.size(); ++i) {
         const auto used = [&keys, i](UINT key) {
             for (size_t j = 0; j < i; ++j) if (keys[j] == key) return true;
             return false;
@@ -246,13 +247,26 @@ constexpr std::array<UINT, 5> DistinctToolKeys(std::array<UINT, 5> keys) {
             }
         }
     }
+    const auto taken = [&](UINT key) { return std::find(keys.begin(), keys.end() - 1, key) != keys.end() - 1; };
+    if (!IsOcrKey(keys.back()) || taken(keys.back())) {
+        keys.back() = 'T';
+        if (taken(keys.back())) {
+            for (const auto& [key, label] : textKeys) {
+                if (IsOcrKey(key) && !taken(key)) {
+                    keys.back() = key;
+                    break;
+                }
+            }
+        }
+    }
     return keys;
 }
 
 static_assert(DistinctToolKeys({VK_CONTROL, VK_CONTROL, VK_SHIFT, 'M', 'T'})[1] == VK_MENU &&
               DistinctToolKeys({VK_MENU, VK_CONTROL, 'M', 'M', 'T'})[3] == VK_SHIFT &&
               DistinctToolKeys({'Q', VK_CONTROL, VK_SHIFT, 'Q', 'T'})[3] == VK_MENU &&
-              DistinctToolKeys({VK_MENU, VK_CONTROL, VK_SHIFT, 'M', 'M'})[4] == 'T');
+              DistinctToolKeys({VK_MENU, VK_CONTROL, VK_SHIFT, 'M', 'M'})[4] == 'T' &&
+              DistinctToolKeys({VK_SPACE, VK_CONTROL, VK_SHIFT, 'T', VK_MENU})[4] == 'A');
 int wheel = 0;
 int wheelNote = -1;
 size_t wheelHistory;
@@ -601,7 +615,7 @@ void PaintStatusBar(HDC dc, HWND window, RECT dirty) {
                                    {L"스탬프", textModifier, name(textModifier)},
                                    {L"화살표", arrowModifier, name(arrowModifier)},
                                    {L"모자이크", mosaicModifier, name(mosaicModifier)},
-                                   {ocrWords.empty() ? L"글자 추출" : L"추출 종료", ocrModifier, name(ocrModifier)}};
+                                   {ocrPhase == OcrPhase::Off ? L"글자 추출" : L"추출 종료", ocrModifier, name(ocrModifier)}};
     // A selected stamp or numbered box takes Up/Down as its number, so the legend says so while it is selected.
     if (selected >= 0 && selected < static_cast<int>(annotations.size()) &&
         (annotations[selected].tool == Tool::Stamp || (annotations[selected].tool == Tool::Box && !annotations[selected].text.empty())))
@@ -1019,6 +1033,13 @@ void ApplyMasks(HWND window, std::unique_ptr<MaskResult> result) {
     else CopyImage(window, false);
     if (!SaveAutoCapture()) SetTitle(window, L"바로 저장 실패");
     if (save) PostMessageW(window, previewSaveMessage, 0, 0);
+    if (ocrPhase == OcrPhase::WaitForMask) {
+        if (result->areas) ReadEntireCapture(window);
+        else {
+            CloseOcrText();
+            SetTitle(window, L"개인정보 자동 가림 실패");
+        }
+    }
 }
 
 void DeleteNote(int index) {
@@ -1169,18 +1190,27 @@ void RefreshHeldKey(UINT message, WPARAM key, LPARAM flags) {
 }
 
 void CloseOcrText() {
-    if (ocrWords.empty()) return;
+    if (ocrPhase == OcrPhase::Off) return;
+    ++ocrRequest;
+    ocrPhase = OcrPhase::Off;
     ocrWords.clear();
+    ocrLines.clear();
     ocrAnchor = ocrFocus = -1;
-    ocrSelecting = false;
+    if (std::exchange(ocrSelecting, false) && GetCapture() == preview) ReleaseCapture();
     if (preview) InvalidateRect(preview, nullptr, FALSE);
 }
 
 bool InOcrArea(HWND window, POINT point) {
-    if (ocrWords.empty()) return false;
-    const auto area = ToCanvas(ocrArea, Canvas(window), ImageSize(*latest));
-    const auto viewport = Viewport(window);  // a zoomed area can reach under the tabs and the status bar
-    return PtInRect(&area, point) && PtInRect(&viewport, point);
+    if (ocrPhase != OcrPhase::Selecting) return false;
+    const auto viewport = Viewport(window);
+    const auto canvas = Canvas(window);
+    if (!PtInRect(&viewport, point) || !PtInRect(&canvas, point)) return false;
+    const auto source = ImageSize(*latest);
+    return std::any_of(ocrLines.begin(), ocrLines.end(), [&](const OcrLine& line) {
+        auto band = ToCanvas(line.bounds, canvas, source);
+        InflateRect(&band, 2, 1);
+        return PtInRect(&band, point);
+    });
 }
 
 // The word nearest a client point, so a drag between or past words still lands on one.
@@ -1232,85 +1262,30 @@ void CopyOcrText(HWND window) {
     SetTitle(window, copied ? L"글자 복사됨" : L"글자 복사 실패");
 }
 
-// Each read word over the text it came from, on white that hides the original; selected words in the selection color.
-void DrawOcrWords(HDC dc, RECT canvas, SIZE source) {
-    const int count = static_cast<int>(ocrWords.size());
-    const int first = ocrAnchor < 0 ? count : std::min(ocrAnchor, ocrFocus);
-    const int last = ocrAnchor < 0 ? -1 : std::max(ocrAnchor, ocrFocus);
-    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
-    const int state = SaveDC(dc);
-    SetBkMode(dc, TRANSPARENT);
-    HFONT font = nullptr;
-    LONG fontHeight = 0;
-    for (int i = 0; i < count; ++i) {
-        const auto& word = ocrWords[i];
-        const bool lineStart = i == 0 || ocrWords[i - 1].line != word.line;
-        const bool nextInLine = i + 1 < count && ocrWords[i + 1].line == word.line;
-        auto box = ToCanvas(word.bounds, canvas, source);
-        if (lineStart) {
-            // The line's band, spaces included, so no stroke of the original shows between words.
-            RECT band = word.bounds;
-            for (int j = i + 1; j < count && ocrWords[j].line == word.line; ++j) UnionRect(&band, &band, &ocrWords[j].bounds);
-            InflateRect(&band, 1, 1);
-            band = ToCanvas(band, canvas, source);
-            SetDCBrushColor(dc, RGB(255, 255, 255));
-            FillRect(dc, &band, brush);
-        }
-        const bool picked = i >= first && i <= last;
-        if (picked) {
-            RECT highlight = box;
-            if (nextInLine && i + 1 <= last) highlight.right = ToCanvas(ocrWords[i + 1].bounds, canvas, source).left;
-            SetDCBrushColor(dc, selectionFrame);
-            FillRect(dc, &highlight, brush);
-        }
-        // Hangul ink fills about 0.9 of the em, so the em is a little taller than the line's ink.
-        const LONG height = std::max(1L, (box.bottom - box.top) * 11 / 10);
-        if (height != fontHeight) {
-            HFONT next = ReadingFont(height);
-            if (!next) break;
-            SelectObject(dc, next);
-            if (font) DeleteObject(font);
-            font = next;
-            fontHeight = height;
-        }
-        SIZE extent{};
-        GetTextExtentPoint32W(dc, word.text.c_str(), static_cast<int>(word.text.size()), &extent);
-        // Pretendard can run wider than the captured font; a narrower em keeps the word inside its own box.
-        HFONT narrow = nullptr;
-        if (extent.cx > box.right - box.left && extent.cx > 0) {
-            narrow = ReadingFont(std::max(1L, height * (box.right - box.left) / extent.cx));
-            if (narrow) SelectObject(dc, narrow);
-        }
-        SetTextColor(dc, picked ? RGB(255, 255, 255) : RGB(27, 27, 27));
-        DrawTextW(dc, word.text.c_str(), static_cast<int>(word.text.size()), &box, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_NOCLIP);
-        if (narrow) {
-            SelectObject(dc, font);
-            DeleteObject(narrow);
-        }
-    }
-    RestoreDC(dc, state);
-    if (font) DeleteObject(font);
-}
-
-// Reads the text in an image-pixel area off the UI thread; ocrFound then lays the words over it.
-void ReadArea(HWND window, RECT area) {
-    // Copies wait for masking, so reading does too, or it would hand out what the mask is about to cover.
+// Reads the shown pixels, including any completed masks, off the UI thread.
+void ReadEntireCapture(HWND window) {
+    if (!latest) return;
     if (masking) {
-        SetTitle(window, L"개인정보를 가린 뒤 다시 드래그하세요");
+        ocrPhase = OcrPhase::WaitForMask;
+        SetTitle(window, L"개인정보 가림 후 글자를 읽습니다…");
         return;
     }
-    // Read from what is shown, so masks and mosaics stay unread.
+    if (KillTimer(window, autoCopyTimer)) CopyImage(window, false);
     const std::shared_ptr<Image> composed = ComposePreview();
     if (!composed) {
+        CloseOcrText();
         SetTitle(window, L"글자 읽기 실패");
         return;
     }
+    ocrPhase = OcrPhase::Reading;
     try {
-        std::thread([composed, area, request = ++ocrRequest, window] {
-            auto* result = new OcrResult{request, area, ReadCaptureText(*composed, area)};
+        std::thread([composed, request = ++ocrRequest, window] {
+            const auto size = ImageSize(*composed);
+            auto* result = new OcrResult{request, ReadText(*composed, {0, 0, size.cx, size.cy})};
             if (!PostMessageW(window, ocrFound, 0, reinterpret_cast<LPARAM>(result))) delete result;
         }).detach();
     } catch (...) {
+        CloseOcrText();
         SetTitle(window, L"글자 읽기 실패");
         return;
     }
@@ -1852,7 +1827,7 @@ void PaintPreview(HDC dc, HWND window, RECT dirty) {
     for (size_t i = 0; i < annotations.size(); ++i) {
         if (!editor || i != static_cast<size_t>(selected)) DrawAnnotation(dc, annotations[i], canvas, size);
     }
-    if (!editor && selected >= 0 && selected < static_cast<int>(annotations.size())) {
+    if (ocrPhase == OcrPhase::Off && !editor && selected >= 0 && selected < static_cast<int>(annotations.size())) {
         const auto border = SelectionFrame(canvas);
         const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
         // Boxes and arrows already outline themselves, so only other notes get the blue selection frame.
@@ -1873,7 +1848,7 @@ void PaintPreview(HDC dc, HWND window, RECT dirty) {
         const auto bounds = ToCanvas(annotations[selected].bounds, canvas, size);
         if (!IsRectEmpty(&bounds)) DrawTextFrame(dc, bounds);
     }
-    DrawOcrWords(dc, canvas, size);
+    PaintOcrOverlay(dc, canvas, size, ocrWords, ocrLines, ocrAnchor, ocrFocus);
     RestoreDC(dc, state);
 }
 
@@ -1886,7 +1861,7 @@ void DrawDraft(HDC dc, HWND window) {
         DrawArrow(dc, {draft.bounds.left, draft.bounds.top}, {draft.bounds.right, draft.bounds.bottom},
                   Scaled(draft.size, canvas, source), Scaled(ArrowHead(draft.size), canvas, source), noteColor);
     }
-    if (draft.tool == Tool::Text || draft.tool == Tool::Mosaic || draft.tool == Tool::Ocr) DrawTextFrame(dc, draft.bounds);
+    if (draft.tool == Tool::Text || draft.tool == Tool::Mosaic) DrawTextFrame(dc, draft.bounds);
 }
 
 // The dragged tab follows the pointer, keeping the spot where it was grabbed.
@@ -2253,7 +2228,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         const auto canvas = Canvas(window);
         const auto viewport = Viewport(window);
-        if (!PtInRect(&canvas, point) || !PtInRect(&viewport, point)) return 0;
+        if (ocrPhase != OcrPhase::Off || !PtInRect(&canvas, point) || !PtInRect(&viewport, point)) return 0;
         FinishEditor(true);
         Select(-1);
         dragStart = point;
@@ -2266,14 +2241,6 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case WM_LBUTTONDOWN: {
         if (draft.tool != Tool::None || adjustment.index >= 0 || panning) return 0;
         const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
-        // A drag over the read words selects them; the OCR key held reads a new area instead.
-        if (InOcrArea(window, point) && GetKeyState(static_cast<int>(ocrModifier)) >= 0) {
-            ocrAnchor = ocrFocus = OcrWordAt(window, point);
-            ocrSelecting = true;
-            SetCapture(window);
-            InvalidateRect(window, nullptr, FALSE);
-            return 0;
-        }
         if (const auto strip = TabStrip(window); PtInRect(&strip, point)) {
             // The tab shows on release, so it can be dragged onto the image still on screen.
             if (const int tab = TabAt(window, point); tab >= 0) {
@@ -2290,6 +2257,15 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         // The status bar only shows; a zoomed image under it must not take stamps or boxes.
         if (const auto viewport = Viewport(window); !PtInRect(&viewport, point)) return 0;
+        if (ocrPhase != OcrPhase::Off) {
+            if (ocrPhase == OcrPhase::Selecting) {
+                ocrAnchor = ocrFocus = InOcrArea(window, point) ? OcrWordAt(window, point) : -1;
+                ocrSelecting = ocrAnchor >= 0;
+                if (ocrSelecting) SetCapture(window);
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+        }
         FinishEditor(true);
         const auto canvas = Canvas(window);
         if (GetKeyState(static_cast<int>(textModifier)) < 0) {
@@ -2317,15 +2293,13 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             SetCapture(window);
             return 0;
         }
-        const bool mosaic = GetKeyState(static_cast<int>(mosaicModifier)) < 0;
-        if (mosaic || GetKeyState(static_cast<int>(ocrModifier)) < 0) {
+        if (GetKeyState(static_cast<int>(mosaicModifier)) < 0) {
             // Mosaic key + drag pixelates the area, even over other notes; blocks grow with the image.
-            // OCR key + drag reads the area's text into a box to copy from, leaving the image as it is.
             Select(-1);
             if (!PtInRect(&canvas, point)) return 0;
             const auto source = ImageSize(*latest);
             dragStart = point;
-            draft = {{}, mosaic ? Tool::Mosaic : Tool::Ocr, std::max(6, static_cast<int>(std::min(source.cx, source.cy) / 100)), {}};
+            draft = {{}, Tool::Mosaic, std::max(6, static_cast<int>(std::min(source.cx, source.cy) / 100)), {}};
             paintDraft = false;
             wheel = 0;
             SetCapture(window);
@@ -2410,16 +2384,19 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         return 0;
     case WM_SETCURSOR:
-        if (reinterpret_cast<HWND>(wParam) == window && LOWORD(lParam) == HTCLIENT &&
-            GetKeyState(static_cast<int>(textModifier)) >= 0 && GetKeyState(static_cast<int>(arrowModifier)) >= 0 &&
-            GetKeyState(static_cast<int>(mosaicModifier)) >= 0 && GetKeyState(static_cast<int>(ocrModifier)) >= 0) {
+        if (reinterpret_cast<HWND>(wParam) == window && LOWORD(lParam) == HTCLIENT && ocrPhase != OcrPhase::Off) {
             POINT point{};
             GetCursorPos(&point);
             ScreenToClient(window, &point);
-            if (InOcrArea(window, point)) {
-                SetCursor(LoadCursorW(nullptr, IDC_IBEAM));
-                return TRUE;
-            }
+            SetCursor(LoadCursorW(nullptr, ocrSelecting || InOcrArea(window, point) ? IDC_IBEAM : IDC_ARROW));
+            return TRUE;
+        }
+        if (reinterpret_cast<HWND>(wParam) == window && LOWORD(lParam) == HTCLIENT &&
+            GetKeyState(static_cast<int>(textModifier)) >= 0 && GetKeyState(static_cast<int>(arrowModifier)) >= 0 &&
+            GetKeyState(static_cast<int>(mosaicModifier)) >= 0) {
+            POINT point{};
+            GetCursorPos(&point);
+            ScreenToClient(window, &point);
             if (const int handle = HandleAt(point); handle >= 0) {
                 const std::array cursors{IDC_SIZENWSE, IDC_SIZENS, IDC_SIZENESW, IDC_SIZEWE};
                 SetCursor(LoadCursorW(nullptr, cursors[handle % cursors.size()]));
@@ -2438,8 +2415,10 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case WM_RBUTTONUP:
     case WM_LBUTTONUP: {
         const bool right = message == WM_RBUTTONUP;
-        if (!right && ocrSelecting) {
-            ReleaseCapture();
+        if (!right && std::exchange(ocrSelecting, false)) {
+            ocrFocus = OcrWordAt(window, {GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
+            if (GetCapture() == window) ReleaseCapture();
+            InvalidateRect(window, nullptr, FALSE);
             return 0;
         }
         if (!right && pressedTab >= 0) {
@@ -2463,7 +2442,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         // Right button draws text and left draws boxes and arrows; the other button's release must not end the draft.
         if (right ? draft.tool == Tool::Text
-                  : draft.tool == Tool::Box || draft.tool == Tool::Arrow || draft.tool == Tool::Mosaic || draft.tool == Tool::Ocr) {
+                  : draft.tool == Tool::Box || draft.tool == Tool::Arrow || draft.tool == Tool::Mosaic) {
             const auto tool = draft.tool;
             const auto canvas = Canvas(window);
             UpdateDraft({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}, canvas);
@@ -2489,12 +2468,6 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                 const LONG x = std::min(start.x, source.cx - 1);
                 const LONG y = std::min(start.y, source.cy - 1);
                 note.bounds = {x, y, std::max(x + 1, end.x), std::max(y + 1, end.y)};
-            }
-            if (tool == Tool::Ocr) {
-                draftGuide.Clear();
-                InvalidateRect(window, nullptr, FALSE);  // erases the frame painted when the drag guide was unavailable
-                if (valid) ReadArea(window, note.bounds);
-                return 0;
             }
             selected =!valid && tool == Tool::Text ? HitNote(anchor, Tool::Text) : -1;
             if (!valid && tool == Tool::Text && selected < 0) {
@@ -2526,7 +2499,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     case WM_LBUTTONDBLCLK:
         // The first click selected the note; double-clicking that same text opens it for editing.
         // Double-clicking a box toggles its solid fill instead.
-        if (!editor && adjustment.index < 0 && draft.tool == Tool::None && selected >= 0 &&
+        if (ocrPhase == OcrPhase::Off && !editor && adjustment.index < 0 && draft.tool == Tool::None && selected >= 0 &&
             NoteAt({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}) == selected) {
             auto& note = annotations[selected];
             if (note.tool == Tool::Box) {
@@ -2562,8 +2535,9 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             if (steps) ZoomAt(window, anchor, steps);
             return 0;
         }
+        if (ocrPhase != OcrPhase::Off) return 0;
         auto* note = draft.tool != Tool::None ? &draft : (selected >= 0 ? &annotations[selected] : nullptr);
-        if (!note || note->tool == Tool::Mask || note->tool == Tool::Mosaic || note->tool == Tool::Ocr) return 0;
+        if (!note || note->tool == Tool::Mask || note->tool == Tool::Mosaic) return 0;
         wheel += GET_WHEEL_DELTA_WPARAM(wParam);
         const int steps = wheel / WHEEL_DELTA;
         wheel %= WHEEL_DELTA;
@@ -2602,25 +2576,37 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         SetBkColor(dc, RGB(255, 255, 255));
         return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
     }
-    case WM_KEYDOWN:
-        if (!ocrWords.empty()) {
-            const bool control = GetKeyState(VK_CONTROL) < 0;
-            // Only a fresh press of the OCR key closes the words, so clicks elsewhere keep them.
-            if (wParam == VK_ESCAPE || (wParam == ocrModifier && !(lParam & (1 << 30)))) {
+    case WM_KEYDOWN: {
+        const bool control = GetKeyState(VK_CONTROL) < 0;
+        if (wParam == ocrModifier && !control && GetKeyState(VK_MENU) >= 0 && GetKeyState(VK_SHIFT) >= 0) {
+            if (lParam & (1 << 30)) return 0;
+            if (ocrPhase != OcrPhase::Off) {
+                CloseOcrText();
+                SetTitle(window);
+            } else if (!editor && draft.tool == Tool::None && adjustment.index < 0 && !panning && pressedTab < 0) {
+                ReadEntireCapture(window);
+            }
+            return 0;
+        }
+        if (ocrPhase != OcrPhase::Off) {
+            if (wParam == VK_ESCAPE) {
                 CloseOcrText();
                 SetTitle(window);
                 return 0;
             }
             if (control && wParam == 'C') {
-                CopyOcrText(window);
+                if (!ocrWords.empty()) CopyOcrText(window);
                 return 0;
             }
             if (control && wParam == 'A') {
-                ocrAnchor = 0;
-                ocrFocus = static_cast<int>(ocrWords.size()) - 1;
-                InvalidateRect(window, nullptr, FALSE);
+                if (!ocrWords.empty()) {
+                    ocrAnchor = 0;
+                    ocrFocus = static_cast<int>(ocrWords.size()) - 1;
+                    InvalidateRect(window, nullptr, FALSE);
+                }
                 return 0;
             }
+            if (!control || wParam != 'S') return 0;
         }
         if (wParam == VK_ESCAPE) {
             if (adjustment.index >= 0) FinishAdjustment(false);
@@ -2653,7 +2639,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             InvalidateRect(window, nullptr, FALSE);
             return 0;
         }
-        if (GetKeyState(VK_CONTROL) >= 0) break;
+        if (!control) break;
         if (wParam == 'S') {
             if ((lParam & 0x40000000) == 0) PostMessageW(window, previewSaveMessage, 0, 0);
             return 0;
@@ -2692,6 +2678,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             return 0;
         }
         break;
+    }
     case WM_TIMER:
         if (wParam != autoCopyTimer) break;
         KillTimer(window, autoCopyTimer);
@@ -2702,19 +2689,20 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         return 0;
     case ocrFound: {
         const std::unique_ptr<OcrResult> result(reinterpret_cast<OcrResult*>(lParam));
-        if (result->request != ocrRequest) return 0;  // a later drag, or another capture shown, took over
-        auto& [model, words] = result->text;
-        const std::wstring engine = model == OcrModelState::Ready ? L"ONNX OCR" :
-            model == OcrModelState::Missing ? L"Windows OCR(모델 없음)" : L"Windows OCR(모델 오류)";
-        if (!words) SetTitle(window, engine + L" · 글자 읽기 실패, Windows OCR 언어를 확인하세요");
-        else if (words->empty()) SetTitle(window, engine + L" · 읽을 글자가 없습니다");
+        if (result->request != ocrRequest || ocrPhase != OcrPhase::Reading) return 0;
+        auto& words = result->words;
+        if (!words || words->empty()) {
+            CloseOcrText();
+            SetTitle(window, words ? L"Windows OCR · 읽을 글자가 없습니다" : L"글자 읽기 실패 · Windows OCR 언어를 확인하세요");
+        }
         else {
             ocrWords = std::move(*words);
-            ocrArea = result->area;
+            ocrLines = GroupOcrLines(ocrWords);
+            ocrPhase = OcrPhase::Selecting;
             ocrAnchor = ocrFocus = -1;
             std::wstring key;
             for (const auto& [vk, label] : textKeys) if (vk == ocrModifier) key = label;
-            SetTitle(window, engine + L" · 드래그로 글자를 고르고 Ctrl+C로 복사, 다시 " + key + L" 키로 닫기");
+            SetTitle(window, L"Windows OCR · 드래그로 글자를 고르고 Ctrl+C로 복사, 다시 " + key + L" 키로 닫기");
             InvalidateRect(window, nullptr, FALSE);
         }
         return 0;
@@ -2903,8 +2891,8 @@ void SetMosaicKey(UINT key) {
 UINT OcrKey() { return ocrModifier; }
 
 void SetOcrKey(UINT key) {
-    ocrModifier = key;
-    const DWORD value = key;
+    ocrModifier = IsOcrKey(key) ? key : DistinctToolKeys({textModifier, plainBoxModifier, arrowModifier, mosaicModifier, key}).back();
+    const DWORD value = ocrModifier;
     RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, ocrKey, REG_DWORD, &value, sizeof(value));
     if (preview) InvalidateRect(preview, nullptr, FALSE);
 }

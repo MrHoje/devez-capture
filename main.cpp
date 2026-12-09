@@ -667,9 +667,9 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
                 L"  • " + plainKey + L" + 왼쪽 드래그: 번호 없는 사각형\r\n"
                 L"  • " + arrowKey + L" + 왼쪽 드래그: 화살표\r\n"
                 L"  • " + mosaicKey + L" + 왼쪽 드래그: 모자이크\r\n"
-                L"  • " + ocrKey + L" + 왼쪽 드래그: 영역의 글자를 읽어 원래 자리에 겹쳐 보여 줌\r\n"
+                L"  • " + ocrKey + L": 현재 캡처 전체의 글자를 읽고 원본 글자 위치를 표시\r\n"
                 L"     그 위를 드래그해 고르고 Ctrl+C로 복사(고르지 않으면 전부), Ctrl+A 전부 선택, 글자 추출 키를 다시 누르거나 Esc로 닫기\r\n"
-                L"  • 위 키는 환경설정 > 주석에서 Ctrl, Alt, Shift, Space, 영문자, 숫자 중에서 고릅니다.\r\n"
+                L"  • 환경설정 > 주석에서 키를 바꿀 수 있습니다. 글자 추출은 Space, 영문자, 숫자를 사용합니다.\r\n"
                 L"  • 클릭: 선택    끌기: 이동    핸들 끌기: 크기    Delete: 삭제\r\n"
                 L"  • 더블클릭: 텍스트 수정, 사각형 안 채우기 켜기/끄기\r\n"
                 L"  • 휠: 두께·글자·스탬프 크기    Ctrl+Z: 되돌리기\r\n"
@@ -746,7 +746,7 @@ constexpr SettingRow settingRows[] = {
     {1, L'\xE70F', L"번호 빼기 키", L"누른 채 드래그하면 번호 없는 사각형", IDC_PLAIN_BOX_KEY, 120, 260},
     {1, L'\xE70F', L"화살표 키", L"누른 채 드래그하면 화살표", IDC_ARROW_KEY, 120, 260},
     {1, L'\xE70F', L"모자이크 키", L"누른 채 드래그하면 모자이크", IDC_MOSAIC_KEY, 120, 260},
-    {1, L'\xE70F', L"글자 추출 키", L"누른 채 드래그하면 영역의 글자를 읽어 복사", IDC_OCR_KEY, 120, 260},
+    {1, L'\xE70F', L"글자 추출 키", L"한 번 누르면 현재 캡처 전체에서 글자를 추출", IDC_OCR_KEY, 120, 260},
     {2, L'\xE714', L"녹화 후", L"멈춘 녹화를 넘기는 방법", IDC_SET_RECORD, 150, 160},
     {3, L'\xE740', L"전체 화면", L"화면 전체를 캡처합니다.", IDC_HOTKEY_FIRST, 190, 32},
     {3, L'\xE7A8', L"드래그 영역", L"드래그한 영역을 캡처합니다.", IDC_HOTKEY_FIRST + 1, 190, 32},
@@ -776,9 +776,13 @@ bool IsHotkeyField(int id) { return id >= IDC_HOTKEY_FIRST && id < IDC_HOTKEY_FI
 constexpr int secondHotkey = captureHotkeyCount / 2;  // a row's second hotkey field is its control + this
 constexpr int hotkeyIconWidth = 30;  // the X or pencil at a hotkey field's right edge, at 96 DPI
 
-int TextKeyIndex(UINT key) {
-    for (size_t i = 0; i < textKeys.size(); ++i) if (textKeys[i].first == key) return static_cast<int>(i);
-    return 0;
+constexpr int TextKeyOffset(int id) { return id == IDC_OCR_KEY ? 3 : 0; }
+static_assert(!IsOcrKey(textKeys[2].first) && IsOcrKey(textKeys[3].first));
+
+int TextKeyIndex(int id, UINT key) {
+    const int offset = TextKeyOffset(id);
+    for (int i = offset; i < static_cast<int>(textKeys.size()); ++i) if (textKeys[i].first == key) return i - offset;
+    return -1;
 }
 
 void SyncPalette(HWND dialog) {
@@ -1099,7 +1103,8 @@ void CreateSettingsControls(HWND dialog) {
             if (row.control == IDC_SET_RECORD) {
                 for (const auto text : {L"파일로 저장", L"클립보드에 복사"}) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(text));
             } else {
-                for (const auto& [key, name] : textKeys) SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name));
+                for (int i = TextKeyOffset(row.control); i < static_cast<int>(textKeys.size()); ++i)
+                    SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(textKeys[i].second));
             }
             SetWindowSubclass(combo, FieldProc, 2, 0);
             // The list pops up as a small rounded panel with a soft edge instead of a black box. Set while it is
@@ -1146,7 +1151,7 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
         CheckDlgButton(dialog, IDC_SET_AUTOSAVE, AutoSaveEnabled());
         CheckDlgButton(dialog, IDC_SET_MASK, AutoMaskEnabled());
         SyncPalette(dialog);
-        for (const auto& field : modifierFields) SendDlgItemMessageW(dialog, field.id, CB_SETCURSEL, TextKeyIndex(field.get()), 0);
+        for (const auto& field : modifierFields) SendDlgItemMessageW(dialog, field.id, CB_SETCURSEL, TextKeyIndex(field.id, field.get()), 0);
         SendDlgItemMessageW(dialog, IDC_SET_RECORD, CB_SETCURSEL, RecordToClipboard(), 0);
         UseHotkeyFields(dialog);
         hotkeyError = false;
@@ -1253,14 +1258,14 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
             if (code != CBN_SELCHANGE) return TRUE;
             const auto selected = SendDlgItemMessageW(dialog, id, CB_GETCURSEL, 0, 0);
             if (selected < 0) return TRUE;
-            const UINT key = textKeys[selected].first, previous = field.get();
-            // The three keys stay distinct: the one that held this key takes over the old one.
+            const UINT key = textKeys[selected + TextKeyOffset(id)].first, previous = field.get();
+            field.set(key);
+            // Free the previous key before giving it to the conflicting tool.
             for (const auto& other : modifierFields) {
                 if (other.id == id || other.get() != key) continue;
                 other.set(previous);
-                SendDlgItemMessageW(dialog, other.id, CB_SETCURSEL, TextKeyIndex(previous), 0);
+                SendDlgItemMessageW(dialog, other.id, CB_SETCURSEL, TextKeyIndex(other.id, other.get()), 0);
             }
-            field.set(key);
             return TRUE;
         }
         switch (id) {

@@ -1,9 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(DevezCapture LANGUAGES CXX RC)
 
-include(cmake/OcrBundle.cmake)
-
-add_executable(DevezCapture WIN32 main.cpp capture.cpp preview.cpp drag_outline.cpp hotkeys.cpp ui_graphics.cpp mask.cpp update.cpp recorder.cpp toast.cpp app.rc app.manifest)
+add_executable(DevezCapture WIN32 main.cpp capture.cpp preview.cpp drag_outline.cpp hotkeys.cpp ui_graphics.cpp mask.cpp ocr_overlay.cpp integrity.cpp update.cpp recorder.cpp toast.cpp app.rc app.manifest)
 target_compile_features(DevezCapture PRIVATE cxx_std_20)
 target_compile_definitions(DevezCapture PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_compile_options(DevezCapture PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>)
@@ -11,17 +9,15 @@ set_property(TARGET DevezCapture PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$
 target_link_libraries(DevezCapture PRIVATE user32 gdi32 shell32 dwmapi d3d11 windowsapp delayimp advapi32 comctl32 comdlg32 gdiplus ole32 winhttp bcrypt mfplat mfreadwrite mfuuid)
 # Media Foundation is delay-loaded: Windows N editions lack it and must still start.
 target_link_options(DevezCapture PRIVATE /DELAYLOAD:d3d11.dll /DELAYLOAD:gdiplus.dll /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll)
-devez_link_ocr(DevezCapture)
 
 include(CTest)
 if(BUILD_TESTING)
-    add_executable(DevezCaptureChecks tests/checks.cpp capture.cpp ui_graphics.cpp mask.cpp update.cpp recorder.cpp drag_outline.cpp app.rc)
+    add_executable(DevezCaptureChecks tests/checks.cpp capture.cpp ui_graphics.cpp mask.cpp ocr_overlay.cpp integrity.cpp update.cpp recorder.cpp drag_outline.cpp app.rc)
     target_include_directories(DevezCaptureChecks PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_compile_features(DevezCaptureChecks PRIVATE cxx_std_20)
     target_compile_definitions(DevezCaptureChecks PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
     target_compile_options(DevezCaptureChecks PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>)
     target_link_libraries(DevezCaptureChecks PRIVATE user32 gdi32 d3d11 windowsapp comctl32 gdiplus ole32 winhttp bcrypt dwmapi mfplat mfreadwrite mfuuid)
     set_property(TARGET DevezCaptureChecks PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-    devez_link_ocr(DevezCaptureChecks)
     add_test(NAME capture_checks COMMAND DevezCaptureChecks)
 endif()
