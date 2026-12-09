@@ -45,3 +45,6 @@ void SetArrowKey(UINT key);
 // Virtual key held while dragging to pixelate the area.
 UINT MosaicKey();
 void SetMosaicKey(UINT key);
+// Virtual key held while dragging to read the area's text into a box to copy from.
+UINT OcrKey();
+void SetOcrKey(UINT key);

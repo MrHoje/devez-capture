@@ -1,6 +1,8 @@
 #include "capture.h"
 #include "geometry.h"
 #include "mask.h"
+#include "ocr_onnx.h"
+#include "integrity.h"
 #include "recorder.h"
 #include "resource.h"
 #include "ui_graphics.h"
@@ -9,6 +11,7 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <chrono>
 #include <thread>
@@ -177,6 +180,18 @@ void CheckMasking() {
     DeleteObject(font);
     DeleteDC(dc);
 
+    const RECT selection{190, 0, 520, 80};
+    const auto onnx = ReadCaptureText(image, selection);
+    std::wstring extracted;
+    for (const auto& word : onnx.words.value_or(std::vector<ReadWord>{})) extracted += word.text;
+    Check(onnx.model == OcrModelState::Ready && extracted.find(L"1234-5678") != std::wstring::npos &&
+          extracted.find(L"연락처") == std::wstring::npos, "bundled ONNX extracts text in the dragged area");
+    const auto blank = ReadCaptureText(image, {400, 0, 520, 80});
+    Check(blank.model == OcrModelState::Ready && blank.words && blank.words->empty(),
+          "a blank selection is separate from an unavailable model");
+    const auto fallback = ReadCaptureText(image, selection, GetModuleHandleW(L"kernel32.dll"));
+    Check(fallback.model == OcrModelState::Missing, "missing ONNX resources select Windows OCR");
+
     std::optional<std::vector<RECT>> found;
     const auto started = GetTickCount64();
     std::thread([&] { found = FindSensitiveRects(image); }).join();
@@ -187,6 +202,16 @@ void CheckMasking() {
     std::printf("OCR on 520x80 took %llu ms\n", GetTickCount64() - started);
     Check(found->size() == 1 && (*found)[0].left >= 180 && (*found)[0].left <= 210 && (*found)[0].right >= 320,
           "OCR covers the rendered phone number and not its label");
+    std::optional<std::vector<ReadWord>> read;
+    read = fallback.words;
+    std::wstring text;
+    bool inside = read && !read->empty();
+    for (const auto& word : read ? *read : std::vector<ReadWord>{}) {
+        text += word.text;
+        inside &= word.bounds.left >= 190 && word.bounds.top >= 20 && word.bounds.bottom <= 60;
+    }
+    Check(text.find(L"1234-5678") != std::wstring::npos && text.find(L"연락처") == std::wstring::npos && inside,
+          "OCR words come from the dragged area, boxed where the text is drawn");
 }
 
 void CheckUpdateJson() {
@@ -196,6 +221,24 @@ void CheckUpdateJson() {
     Check(JsonString(json, L"sha256").empty(), "missing field reads empty");
     Check(NewerVersion(L"1.2.10", L"1.2.9") && !NewerVersion(L"1.2.9", L"1.2.10") && !NewerVersion(L"1.0.0", L"1.0.0"),
           "versions compare numerically");
+}
+
+void CheckOcrUpdateFile() {
+    wchar_t folder[MAX_PATH]{}, path[MAX_PATH]{};
+    if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"dco", 0, path)) {
+        Check(false, "create OCR update fixture");
+        return;
+    }
+    constexpr std::wstring_view known = L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    {
+        std::ofstream file(path, std::ios::binary);
+        file << "abc";
+    }
+    const std::filesystem::path package(path);
+    Check(MatchesSha256(package, known) && !MatchesSha256(package, Sha256Hex("new model")),
+          "only matching OCR package can be reused");
+    DeleteFileW(path);
+    Check(!MatchesSha256(package, known), "missing OCR package needs replacement");
 }
 
 // Odd sizes are trimmed to even ones, which H.264 needs.
@@ -217,11 +260,34 @@ void CheckRecording() {
 }
 }
 
-int main() {
+void CheckReadingFont() {
+    HDC dc = CreateCompatibleDC(nullptr);
+    HFONT font = ReadingFont(15);
+    wchar_t face[LF_FACESIZE]{};
+    if (dc && font) {
+        const auto original = SelectObject(dc, font);
+        GetTextFaceW(dc, LF_FACESIZE, face);
+        SelectObject(dc, original);
+    }
+    if (font) DeleteObject(font);
+    if (dc) DeleteDC(dc);
+    Check(std::wstring(face) == L"Pretendard Medium", "embedded Pretendard Medium reaches GDI");
+}
+
+int main(int argc, char** argv) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (argc == 2 && std::string_view(argv[1]) == "--ocr") {
+        LoadAppFont(GetModuleHandleW(nullptr));
+        CheckMasking();
+        CheckOcrUpdateFile();
+        ReleaseAppFont();
+        return passed ? 0 : 1;
+    }
     CheckGeometry();
     CheckUpdateJson();
+    CheckOcrUpdateFile();
     LoadAppFont(GetModuleHandleW(nullptr));
+    CheckReadingFont();
     CheckPngAndIcon();
     CheckStampInk();
     CheckMasking();

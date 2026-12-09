@@ -3,7 +3,8 @@
   <PropertyGroup>
     <OutputName>DevezCapture_Setup_$(Version)</OutputName>
     <InstallerPlatform>x64</InstallerPlatform>
-    <DefineConstants>Version=$(Version);AppDir=..\build\Release</DefineConstants>
+    <AppDir Condition="'$(AppDir)' == ''">..\build\Release</AppDir>
+    <DefineConstants>Version=$(Version);AppDir=$(AppDir)</DefineConstants>
     <!-- DevezTools 와 같은 이유로 ICE 검사는 끈다: 백신이 갓 만든 MSI 를 잡으면 검사가 들쑥날쑥 실패한다. 설치 확인은 실제 설치·제거로 한다. -->
     <SuppressValidation>true</SuppressValidation>
   </PropertyGroup>

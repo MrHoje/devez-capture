@@ -51,7 +51,13 @@ bool Luhn(std::wstring_view number) {
 
 enum class Kind { Number, Resident, Card, Passport, Email };
 
-void ReadTile(const OcrEngine& engine, HDC source, HDC target, RECT tile, LONG scale, std::vector<RECT>& found) {
+OcrEngine CreateEngine() {
+    auto engine = OcrEngine::TryCreateFromLanguage(winrt::Windows::Globalization::Language(L"ko"));
+    return engine ? engine : OcrEngine::TryCreateFromUserProfileLanguages();
+}
+
+// The tile of the image in source enlarged scale times, as OCR takes it.
+SoftwareBitmap ScaledBitmap(HDC source, HDC target, RECT tile, LONG scale) {
     const SIZE size{(tile.right - tile.left) * scale, (tile.bottom - tile.top) * scale};
     Image scaled(size);
     const auto original = scaled.bitmap ? SelectObject(target, scaled.bitmap) : nullptr;
@@ -71,10 +77,53 @@ void ReadTile(const OcrEngine& engine, HDC source, HDC target, RECT tile, LONG s
     winrt::Windows::Storage::Streams::Buffer buffer(static_cast<uint32_t>(count * 4));
     std::memcpy(buffer.data(), pixels, count * 4);
     buffer.Length(static_cast<uint32_t>(count * 4));
-    const auto bitmap = SoftwareBitmap::CreateCopyFromBuffer(buffer, BitmapPixelFormat::Bgra8, size.cx, size.cy,
-                                                             BitmapAlphaMode::Premultiplied);
+    return SoftwareBitmap::CreateCopyFromBuffer(buffer, BitmapPixelFormat::Bgra8, size.cx, size.cy, BitmapAlphaMode::Premultiplied);
+}
 
-    for (const auto& line : engine.RecognizeAsync(bitmap).get().Lines()) {
+// Runs read(source, target) with the image selected into source and target free for scaling; false when GDI or read fails.
+template <class Read> bool WithImageDC(const Image& image, Read read) {
+    HDC source = CreateCompatibleDC(nullptr);
+    HDC target = source ? CreateCompatibleDC(nullptr) : nullptr;
+    const auto original = target ? SelectObject(source, image.bitmap) : nullptr;
+    bool done = false;
+    if (original) {
+        try {
+            read(source, target);
+            done = true;
+        } catch (...) {
+        }
+        SelectObject(source, original);
+    }
+    if (target) DeleteDC(target);
+    if (source) DeleteDC(source);
+    return done;
+}
+
+// Runs recognize in a WinRT apartment on this thread; nullopt when that or OCR fails.
+template <class Recognize> auto InApartment(Recognize recognize) -> decltype(recognize()) {
+    try {
+        winrt::init_apartment();
+    } catch (...) {
+        return std::nullopt;
+    }
+    decltype(recognize()) found;
+    try {
+        found = recognize();
+    } catch (...) {
+    }
+    winrt::uninit_apartment();
+    return found;
+}
+
+// An OCR box in the scaled tile, back in image pixels.
+RECT ImageBox(const winrt::Windows::Foundation::Rect& box, RECT tile, LONG scale) {
+    return {tile.left + static_cast<LONG>(std::floor(box.X / scale)), tile.top + static_cast<LONG>(std::floor(box.Y / scale)),
+            tile.left + static_cast<LONG>(std::ceil((box.X + box.Width) / scale)),
+            tile.top + static_cast<LONG>(std::ceil((box.Y + box.Height) / scale))};
+}
+
+void ReadTile(const OcrEngine& engine, HDC source, HDC target, RECT tile, LONG scale, std::vector<RECT>& found) {
+    for (const auto& line : engine.RecognizeAsync(ScaledBitmap(source, target, tile, scale)).get().Lines()) {
         std::wstring text;
         std::vector<std::pair<size_t, winrt::Windows::Foundation::Rect>> words;
         for (const auto& word : line.Words()) {
@@ -87,11 +136,11 @@ void ReadTile(const OcrEngine& engine, HDC source, HDC target, RECT tile, LONG s
             for (size_t i = 0; i < words.size(); ++i) {
                 const size_t end = i + 1 < words.size() ? words[i + 1].first : text.size();
                 if (words[i].first >= last || end <= first) continue;
-                const auto& box = words[i].second;
-                area.left = std::min(area.left, tile.left + static_cast<LONG>(std::floor(box.X / scale)));
-                area.top = std::min(area.top, tile.top + static_cast<LONG>(std::floor(box.Y / scale)));
-                area.right = std::max(area.right, tile.left + static_cast<LONG>(std::ceil((box.X + box.Width) / scale)));
-                area.bottom = std::max(area.bottom, tile.top + static_cast<LONG>(std::ceil((box.Y + box.Height) / scale)));
+                const auto box = ImageBox(words[i].second, tile, scale);
+                area.left = std::min(area.left, box.left);
+                area.top = std::min(area.top, box.top);
+                area.right = std::max(area.right, box.right);
+                area.bottom = std::max(area.bottom, box.bottom);
             }
             if (area.left > area.right) continue;
             InflateRect(&area, 2, 2);
@@ -106,8 +155,7 @@ void ReadTile(const OcrEngine& engine, HDC source, HDC target, RECT tile, LONG s
 }
 
 std::optional<std::vector<RECT>> Recognize(const Image& image) {
-    auto engine = OcrEngine::TryCreateFromLanguage(winrt::Windows::Globalization::Language(L"ko"));
-    if (!engine) engine = OcrEngine::TryCreateFromUserProfileLanguages();
+    const auto engine = CreateEngine();
     if (!engine) return std::nullopt;
 
     // At 1x, 9-10px Malgun Gothic numbers went unread; 2x read them all. Overlap keeps a line whole in one tile.
@@ -116,29 +164,52 @@ std::optional<std::vector<RECT>> Recognize(const Image& image) {
     const LONG limit = static_cast<LONG>(OcrEngine::MaxImageDimension()) / scale;
     if (limit <= overlap || size.cx <= 0 || size.cy <= 0) return std::nullopt;
 
-    HDC source = CreateCompatibleDC(nullptr);
-    HDC target = source ? CreateCompatibleDC(nullptr) : nullptr;
-    const auto original = target ? SelectObject(source, image.bitmap) : nullptr;
-    std::optional<std::vector<RECT>> found;
-    if (original) {
-        try {
-            std::vector<RECT> areas;
-            for (LONG top = 0;; top += limit - overlap) {
-                for (LONG left = 0;; left += limit - overlap) {
-                    const RECT tile{left, top, std::min(left + limit, size.cx), std::min(top + limit, size.cy)};
-                    ReadTile(engine, source, target, tile, scale, areas);
-                    if (tile.right == size.cx) break;
-                }
-                if (top + limit >= size.cy) break;
+    std::vector<RECT> areas;
+    const bool read = WithImageDC(image, [&](HDC source, HDC target) {
+        for (LONG top = 0;; top += limit - overlap) {
+            for (LONG left = 0;; left += limit - overlap) {
+                const RECT tile{left, top, std::min(left + limit, size.cx), std::min(top + limit, size.cy)};
+                ReadTile(engine, source, target, tile, scale, areas);
+                if (tile.right == size.cx) break;
             }
-            found = std::move(areas);
-        } catch (...) {
+            if (top + limit >= size.cy) break;
         }
-        SelectObject(source, original);
-    }
-    if (target) DeleteDC(target);
-    if (source) DeleteDC(source);
-    return found;
+    });
+    if (!read) return std::nullopt;
+    return areas;
+}
+
+std::optional<std::vector<ReadWord>> RecognizeText(const Image& image, RECT area) {
+    const auto engine = CreateEngine();
+    if (!engine) return std::nullopt;
+    const RECT bounds{0, 0, image.info.bmiHeader.biWidth, -image.info.bmiHeader.biHeight};
+    if (!IntersectRect(&area, &area, &bounds)) return std::vector<ReadWord>{};
+    // shortcut: an area past OCR's size limit is cut to it; tile it like Recognize if selections that big come up.
+    const LONG limit = static_cast<LONG>(OcrEngine::MaxImageDimension());
+    area.right = std::min(area.right, area.left + limit);
+    area.bottom = std::min(area.bottom, area.top + limit);
+    const LONG scale = std::max(area.right - area.left, area.bottom - area.top) * 2 <= limit ? 2 : 1;
+    std::vector<ReadWord> words;
+    const bool read = WithImageDC(image, [&](HDC source, HDC target) {
+        int number = 0;
+        for (const auto& line : engine.RecognizeAsync(ScaledBitmap(source, target, area, scale)).get().Lines()) {
+            const size_t first = words.size();
+            LONG top = LONG_MAX, bottom = LONG_MIN;
+            for (const auto& word : line.Words()) {
+                words.push_back({ImageBox(word.BoundingRect(), area, scale), std::wstring(word.Text()), number});
+                top = std::min(top, words.back().bounds.top);
+                bottom = std::max(bottom, words.back().bounds.bottom);
+            }
+            // One height for the whole line, so it reads and highlights as a single band.
+            for (size_t i = first; i < words.size(); ++i) {
+                words[i].bounds.top = top;
+                words[i].bounds.bottom = bottom;
+            }
+            ++number;
+        }
+    });
+    if (!read) return std::nullopt;
+    return words;
 }
 }
 
@@ -177,16 +248,9 @@ std::vector<std::pair<size_t, size_t>> SensitiveRanges(std::wstring_view line) {
 }
 
 std::optional<std::vector<RECT>> FindSensitiveRects(const Image& image) {
-    try {
-        winrt::init_apartment();
-    } catch (...) {
-        return std::nullopt;
-    }
-    std::optional<std::vector<RECT>> found;
-    try {
-        found = Recognize(image);
-    } catch (...) {
-    }
-    winrt::uninit_apartment();
-    return found;
+    return InApartment([&] { return Recognize(image); });
+}
+
+std::optional<std::vector<ReadWord>> ReadText(const Image& image, RECT area) {
+    return InApartment([&] { return RecognizeText(image, area); });
 }

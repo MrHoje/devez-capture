@@ -21,6 +21,7 @@ using namespace Gdiplus;
 const void* fontBytes;
 DWORD fontSize;
 HANDLE privateFont;
+HANDLE mediumFont;
 ULONG_PTR graphicsToken;
 std::unique_ptr<PrivateFontCollection> fonts;
 std::unique_ptr<FontFamily> family;
@@ -37,17 +38,22 @@ bool StartGraphics() {
     }
     return true;
 }
+
+// Makes an embedded font file usable by GDI; bytes and size are the file, null when it is missing.
+HANDLE AddEmbeddedFont(HINSTANCE instance, int id, const void*& bytes, DWORD& size) {
+    const auto resource = FindResourceW(instance, MAKEINTRESOURCEW(id), RT_RCDATA);
+    bytes = resource ? LockResource(LoadResource(instance, resource)) : nullptr;
+    size = resource ? SizeofResource(instance, resource) : 0;
+    DWORD count = 0;
+    return bytes && size ? AddFontMemResourceEx(const_cast<void*>(bytes), size, nullptr, &count) : nullptr;
+}
 }
 
 void LoadAppFont(HINSTANCE instance) {
-    const auto resource = FindResourceW(instance, MAKEINTRESOURCEW(IDR_PRETENDARD), RT_RCDATA);
-    if (!resource) return;
-    fontBytes = LockResource(LoadResource(instance, resource));
-    fontSize = SizeofResource(instance, resource);
-    if (fontBytes && fontSize) {
-        DWORD count = 0;
-        privateFont = AddFontMemResourceEx(const_cast<void*>(fontBytes), fontSize, nullptr, &count);
-    }
+    privateFont = AddEmbeddedFont(instance, IDR_PRETENDARD, fontBytes, fontSize);
+    const void* bytes{};
+    DWORD size{};
+    mediumFont = AddEmbeddedFont(instance, IDR_PRETENDARD_MEDIUM, bytes, size);  // GDI only; GDI+ draws Regular
 }
 
 void ReleaseAppFont() {
@@ -55,11 +61,17 @@ void ReleaseAppFont() {
     fonts.reset();
     if (graphicsToken) GdiplusShutdown(graphicsToken);
     if (privateFont) RemoveFontMemResourceEx(privateFont);
+    if (mediumFont) RemoveFontMemResourceEx(mediumFont);
 }
 
 HFONT AppFont(int height, DWORD quality) {
     return CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, quality, DEFAULT_PITCH, L"Pretendard");
+}
+
+HFONT ReadingFont(int height) {
+    return CreateFontW(-height, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                       OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Pretendard Medium");
 }
 
 namespace {

@@ -1,11 +1,13 @@
-#define IDC_HOTKEY_FIRST 1001
-// IDC_HOTKEY_FIRST + 3 is the recording hotkey.
+// IDC_HOTKEY_FIRST + 0..3 are each capture's first hotkey (+ 3 recording), + 4..7 its second.
+#define IDC_HOTKEY_FIRST 1030
 #define IDC_HOTKEY_ERROR 1008
 #define IDC_STAMP_KEY 1005
 #define IDC_PLAIN_BOX_KEY 1006
 #define IDC_ARROW_KEY 1007
 #define IDC_MOSAIC_KEY 1009
+#define IDC_OCR_KEY 1010
 #define IDR_PRETENDARD 110
+#define IDR_PRETENDARD_MEDIUM 111
 #define IDD_HELP 120
 #define IDC_HELP_TEXT 1201
 #define IDI_CAPTURE 130

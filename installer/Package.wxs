@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
-  <!-- 사용자 폴더에 설치해 앱의 자동 업데이트(exe 교체)가 관리자 권한 없이 동작한다. UpgradeCode 는 바꾸지 않는다. -->
+  <!-- 실행 파일과 OCR 파일을 하나의 MSI로 설치한다. UpgradeCode 는 바꾸지 않는다. -->
   <Package Name="Devez Capture" Manufacturer="Devez" Version="$(var.Version)" UpgradeCode="8C2E4B17-3D6A-4F91-A5B8-62E0C9D14F73"
            Scope="perUser" Language="1042" Codepage="949">
     <SummaryInformation Codepage="949" />
@@ -31,6 +31,9 @@
         <!-- 앱이 쓰는 것과 같은 자동 시작 값. MSI 가 갖고 있어야 제거할 때 함께 지워진다. -->
         <RegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="DevezCapture"
                        Type="string" Value="&quot;[#AppExe]&quot;" />
+      </Component>
+      <Component Id="OcrBundle">
+        <File Id="OcrData" Source="$(var.AppDir)\DevezCapture.Ocr.dll" />
       </Component>
     </ComponentGroup>
 

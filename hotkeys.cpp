@@ -3,27 +3,43 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <commctrl.h>
+#include <thread>
+#include <utility>
+
+// HKM_SETHOTKEY raises no EN_CHANGE, so the settings dialog is told here and applies the chord like a typed one.
+void SetHotkeyField(HWND field, WORD chord) {
+    SendMessageW(field, HKM_SETHOTKEY, chord, 0);
+    SendMessageW(GetParent(field), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(field), EN_CHANGE), reinterpret_cast<LPARAM>(field));
+}
 
 namespace {
 constexpr wchar_t settingsKey[] = L"Software\\Devez Capture";
 constexpr wchar_t hotkeyKey[] = L"CaptureHotkeys";
 constexpr BYTE modifierMask = HOTKEYF_CONTROL | HOTKEYF_SHIFT | HOTKEYF_ALT;
 constexpr auto titles = std::array{L"전체 화면 캡처", L"영역 캡처", L"창 캡처", L"영역 녹화"};
-using Chords = std::array<WORD, titles.size()>;
+using Chords = std::array<WORD, captureHotkeyCount>;  // capture i has chords i and i + titles.size()
+static_assert(captureHotkeyCount == 2 * static_cast<int>(titles.size()));
 constexpr DWORD oldChordsBytes = 3 * sizeof(WORD);  // saved before recording had a hotkey
+constexpr DWORD singleChordsBytes = static_cast<DWORD>(titles.size() * sizeof(WORD));  // saved before each capture had two
 Chords chords{MAKEWORD(VK_F1, HOTKEYF_CONTROL | HOTKEYF_SHIFT),
               MAKEWORD(VK_F2, HOTKEYF_CONTROL | HOTKEYF_SHIFT),
               MAKEWORD(VK_F3, HOTKEYF_CONTROL | HOTKEYF_SHIFT),
               MAKEWORD(VK_F4, HOTKEYF_CONTROL | HOTKEYF_SHIFT)};
-std::array<bool, titles.size()> registered{};
+std::array<bool, captureHotkeyCount> registered{};
 HWND settings;
 HWND hotkeyHost;  // owns the hotkeys
+std::atomic<BYTE> appsChords;  // bit m set: the Menu key with HOTKEYF modifiers m is one of ours
+bool appsHeld;  // the Menu key press now held went to us, and so does its release
+HANDLE appsStop;  // set to end appsThread
+std::thread appsThread;
 
+// The Menu key is the one key allowed alone: it has no use of its own while typing.
 constexpr bool ValidChord(WORD chord) {
     const BYTE key = LOBYTE(chord);
     const BYTE modifiers = HIBYTE(chord);
-    if (!key || !modifiers || (modifiers & ~modifierMask) || key == VK_F12 || key == VK_PACKET ||
+    if (!key || (!modifiers && key != VK_APPS) || (modifiers & ~modifierMask) || key == VK_F12 || key == VK_PACKET ||
         key == VK_SHIFT || key == VK_CONTROL || key == VK_MENU || key == VK_LWIN || key == VK_RWIN) return false;
     return modifiers != HOTKEYF_CONTROL ||
            (key != 'A' && key != 'C' && key != 'V' && key != 'X' && key != 'Y' && key != 'Z');
@@ -40,9 +56,11 @@ constexpr bool ValidChords(const Chords& values) {
 }
 
 static_assert(ValidChord(MAKEWORD('C', HOTKEYF_CONTROL | HOTKEYF_SHIFT)) &&
-              !ValidChord(MAKEWORD('C', HOTKEYF_CONTROL)) && !ValidChord(MAKEWORD(VK_F12, HOTKEYF_ALT)));
+              !ValidChord(MAKEWORD('C', HOTKEYF_CONTROL)) && !ValidChord(MAKEWORD(VK_F12, HOTKEYF_ALT)) &&
+              ValidChord(MAKEWORD(VK_APPS, 0)) && !ValidChord(MAKEWORD('C', 0)));
 static_assert(ValidChords({0, 0, MAKEWORD(VK_F1, HOTKEYF_ALT)}) &&
-              !ValidChords({0, MAKEWORD(VK_F1, HOTKEYF_ALT), MAKEWORD(VK_F1, HOTKEYF_ALT)}));
+              !ValidChords({0, MAKEWORD(VK_F1, HOTKEYF_ALT), MAKEWORD(VK_F1, HOTKEYF_ALT)}) &&
+              !ValidChords({MAKEWORD(VK_APPS, 0), 0, 0, 0, MAKEWORD(VK_APPS, 0)}));
 
 bool RegisterChord(HWND host, WORD chord) {
     const auto modifiers = HIBYTE(chord);
@@ -53,9 +71,57 @@ bool RegisterChord(HWND host, WORD chord) {
     return RegisterHotKey(host, chord, flags, LOBYTE(chord)) != FALSE;
 }
 
+// A hotkey takes only the press, and the Menu key opens the context menu on its release, so both stop here.
+LRESULT CALLBACK SwallowAppsKey(int code, WPARAM wParam, LPARAM lParam) {
+    const auto* key = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+    if (code == HC_ACTION && key->vkCode == VK_APPS) {
+        if (key->flags & LLKHF_UP) {
+            if (std::exchange(appsHeld, false)) return 1;
+        } else {
+            BYTE modifiers = 0;
+            if (GetAsyncKeyState(VK_CONTROL) < 0) modifiers |= HOTKEYF_CONTROL;
+            if (GetAsyncKeyState(VK_SHIFT) < 0) modifiers |= HOTKEYF_SHIFT;
+            if (GetAsyncKeyState(VK_MENU) < 0) modifiers |= HOTKEYF_ALT;
+            if (!appsHeld && (appsChords & (1 << modifiers))) {
+                appsHeld = true;
+                PostMessageW(hotkeyHost, WM_HOTKEY, MAKEWORD(VK_APPS, modifiers), 0);
+            }
+            if (appsHeld) return 1;  // auto-repeat of the press already taken
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
+// The keyboard hook runs, on its own thread like HoldClicks, only while a Menu key chord is registered.
+void WatchAppsKey() {
+    BYTE mask = 0;
+    for (size_t i = 0; i < chords.size(); ++i) {
+        if (registered[i] && LOBYTE(chords[i]) == VK_APPS) mask |= 1 << HIBYTE(chords[i]);
+    }
+    appsChords = mask;
+    if (mask && !appsStop && (appsStop = CreateEventW(nullptr, TRUE, FALSE, nullptr))) {
+        try {
+            appsThread = std::thread([stop = appsStop] {
+                appsHeld = false;
+                HHOOK hook = SetWindowsHookExW(WH_KEYBOARD_LL, SwallowAppsKey, GetModuleHandleW(nullptr), 0);
+                while (hook && MsgWaitForMultipleObjects(1, &stop, FALSE, INFINITE, QS_ALLINPUT) == WAIT_OBJECT_0 + 1) {
+                    for (MSG message{}; PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE);) {}
+                }
+                if (hook) UnhookWindowsHookEx(hook);
+            });
+        } catch (...) {
+            CloseHandle(std::exchange(appsStop, nullptr));
+        }
+    } else if (!mask && appsStop) {
+        SetEvent(appsStop);
+        if (appsThread.joinable()) appsThread.join();
+        CloseHandle(std::exchange(appsStop, nullptr));
+    }
+}
+
 const wchar_t* ApplyChords(HWND host, const Chords& next) {
     if (!ValidChords(next)) return L"서로 다른 조합을 입력하세요. Ctrl+C 같은 편집 단축키는 사용할 수 없습니다.";
-    std::array<bool, titles.size()> added{};
+    std::array<bool, captureHotkeyCount> added{};
     const wchar_t* error = nullptr;
     for (size_t i = 0; i < next.size(); ++i) {
         if (!next[i]) continue;
@@ -82,25 +148,22 @@ const wchar_t* ApplyChords(HWND host, const Chords& next) {
     }
     chords = next;
     for (size_t i = 0; i < chords.size(); ++i) registered[i] = chords[i] != 0;
+    WatchAppsKey();
     return nullptr;
 }
 
-// HKM_SETHOTKEY raises no EN_CHANGE, so the settings dialog is told here and applies the chord like a typed one.
-void SetField(HWND field, WORD chord) {
-    SendMessageW(field, HKM_SETHOTKEY, chord, 0);
-    SendMessageW(GetParent(field), WM_COMMAND, MAKEWPARAM(GetDlgCtrlID(field), EN_CHANGE), reinterpret_cast<LPARAM>(field));
-}
-
-// Windows sends Print Screen only as a key-up, which the hotkey control ignores, so record it here.
+// Windows sends Print Screen only as a key-up, and the hotkey control ignores the Menu key, so both are recorded here.
 LRESULT CALLBACK HotkeyFieldProc(HWND field, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
-    if ((message == WM_KEYUP || message == WM_SYSKEYUP) && wParam == VK_SNAPSHOT) {
+    const bool up = message == WM_KEYUP || message == WM_SYSKEYUP, down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
+    if ((up && wParam == VK_SNAPSHOT) || (down && wParam == VK_APPS)) {
         BYTE modifiers = 0;
         if (GetKeyState(VK_CONTROL) < 0) modifiers |= HOTKEYF_CONTROL;
         if (GetKeyState(VK_SHIFT) < 0) modifiers |= HOTKEYF_SHIFT;
         if (GetKeyState(VK_MENU) < 0) modifiers |= HOTKEYF_ALT;
-        SetField(field, MAKEWORD(VK_SNAPSHOT, modifiers));
+        SetHotkeyField(field, MAKEWORD(static_cast<BYTE>(wParam), modifiers));
         return 0;
     }
+    if (up && wParam == VK_APPS) return 0;  // its release would open the context menu
     return DefSubclassProc(field, message, wParam, lParam);
 }
 
@@ -111,8 +174,8 @@ bool RegisterCaptureHotkeys(HWND host) {
     Chords saved = chords;  // an older, shorter value keeps the default for the keys it lacks
     DWORD bytes = sizeof(saved);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, hotkeyKey, RRF_RT_REG_BINARY, nullptr, saved.data(), &bytes) == ERROR_SUCCESS &&
-        (bytes == sizeof(saved) || bytes == oldChordsBytes)) {
-        if (bytes == oldChordsBytes && !ValidChords(saved)) saved.back() = 0;  // the default clashed with a key already chosen
+        (bytes == sizeof(saved) || bytes == singleChordsBytes || bytes == oldChordsBytes)) {
+        if (bytes == oldChordsBytes && !ValidChords(saved)) saved[titles.size() - 1] = 0;  // the recording default clashed with a key already chosen
         if (ValidChords(saved)) chords = saved;
     }
     bool allRegistered = true;
@@ -121,21 +184,23 @@ bool RegisterCaptureHotkeys(HWND host) {
         registered[i] = RegisterChord(host, chords[i]);
         allRegistered &= registered[i];
     }
+    WatchAppsKey();
     return allRegistered;
 }
 
 void UnregisterCaptureHotkeys(HWND host) {
     for (size_t i = 0; i < chords.size(); ++i) if (registered[i]) UnregisterHotKey(host, chords[i]);
     registered.fill(false);
+    WatchAppsKey();
 }
 
 int CaptureModeForHotkey(WPARAM id) {
     for (size_t i = 0; i < chords.size(); ++i) {
         if (!registered[i] || id != chords[i]) continue;
-        if (!settings) return static_cast<int>(i + 1);
+        if (!settings) return static_cast<int>(i % titles.size() + 1);
         const HWND focus = GetFocus();
         for (int field = 0; field < static_cast<int>(chords.size()); ++field) {
-            if (focus == GetDlgItem(settings, IDC_HOTKEY_FIRST + field)) SetField(focus, static_cast<WORD>(id));
+            if (focus == GetDlgItem(settings, IDC_HOTKEY_FIRST + field)) SetHotkeyField(focus, static_cast<WORD>(id));
         }
         break;
     }
@@ -160,11 +225,14 @@ std::vector<std::wstring> ChordParts(WORD chord) {
 }
 
 std::wstring CaptureMenuLabel(int mode) {
-    const int index = mode - 1;
-    std::wstring label = titles[index];
-    if (!registered[index]) return label;
-    const auto parts = ChordParts(chords[index]);
-    for (size_t i = 0; i < parts.size(); ++i) label += (i ? L"+" : L"\t") + parts[i];
+    std::wstring label = titles[mode - 1];
+    bool first = true;
+    for (size_t index = mode - 1; index < chords.size(); index += titles.size()) {
+        if (!registered[index]) continue;
+        label += std::exchange(first, false) ? L"\t" : L", ";
+        const auto parts = ChordParts(chords[index]);
+        for (size_t i = 0; i < parts.size(); ++i) label += (i ? L"+" : L"") + parts[i];
+    }
     return label;
 }
 

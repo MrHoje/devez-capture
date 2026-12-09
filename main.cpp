@@ -27,7 +27,7 @@ constexpr wchar_t hostClass[] = L"DevezCapture.Host";
 constexpr wchar_t selectorClass[] = L"DevezCapture.Selector";
 constexpr UINT trayMessage = WM_APP + 1;
 constexpr wchar_t frozenClass[] = L"DevezCapture.Frozen";
-constexpr int escapeHotkey = VK_ESCAPE;  // capture chords always carry a modifier, so their ids never equal this
+constexpr int escapeHotkey = VK_ESCAPE;  // capture chords carry a modifier or are the Menu key, so their ids never equal this
 constexpr UINT quitCommand = 4;
 constexpr UINT settingsCommand = 5;
 constexpr UINT helpCommand = 6;
@@ -637,12 +637,13 @@ void FinishRecording() {
 
 INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
     if (message == WM_INITDIALOG) {
-        std::wstring textKey = L"Alt", plainKey = L"Ctrl", arrowKey = L"Shift", mosaicKey = L"M";
+        std::wstring textKey = L"Alt", plainKey = L"Ctrl", arrowKey = L"Shift", mosaicKey = L"M", ocrKey = L"T";
         for (const auto& [key, name] : textKeys) {
             if (key == TextKey()) textKey = name;
             if (key == PlainBoxKey()) plainKey = name;
             if (key == ArrowKey()) arrowKey = name;
             if (key == MosaicKey()) mosaicKey = name;
+            if (key == OcrKey()) ocrKey = name;
         }
         std::wstring help = L"★★ 클립보드는 항상 최신 결과로 바로 바뀝니다 ★★\r\n"
                             L"  • 캡처하는 즉시 이미지가 클립보드에 들어갑니다. 바로 붙여넣으세요.\r\n"
@@ -666,6 +667,8 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
                 L"  • " + plainKey + L" + 왼쪽 드래그: 번호 없는 사각형\r\n"
                 L"  • " + arrowKey + L" + 왼쪽 드래그: 화살표\r\n"
                 L"  • " + mosaicKey + L" + 왼쪽 드래그: 모자이크\r\n"
+                L"  • " + ocrKey + L" + 왼쪽 드래그: 영역의 글자를 읽어 원래 자리에 겹쳐 보여 줌\r\n"
+                L"     그 위를 드래그해 고르고 Ctrl+C로 복사(고르지 않으면 전부), Ctrl+A 전부 선택, 글자 추출 키를 다시 누르거나 Esc로 닫기\r\n"
                 L"  • 위 키는 환경설정 > 주석에서 Ctrl, Alt, Shift, Space, 영문자, 숫자 중에서 고릅니다.\r\n"
                 L"  • 클릭: 선택    끌기: 이동    핸들 끌기: 크기    Delete: 삭제\r\n"
                 L"  • 더블클릭: 텍스트 수정, 사각형 안 채우기 켜기/끄기\r\n"
@@ -725,7 +728,7 @@ constexpr std::array palette{RGB(255, 0, 0), RGB(255, 122, 0), RGB(245, 196, 0),
 constexpr std::array paletteNames{L"빨강", L"주황", L"노랑", L"초록", L"파랑", L"보라", L"분홍", L"검정"};
 constexpr std::array pageNames{L"일반", L"주석", L"녹화", L"단축키", L"정보"};
 constexpr std::array pageIcons{L'\xE713', L'\xE70F', L'\xE714', L'\xE765', L'\xE946'};  // Segoe MDL2 Assets glyphs
-constexpr wchar_t hotkeyHint[] = L"키를 클릭한 뒤 새 키 조합을 누르면 바로 적용됩니다.";
+constexpr wchar_t hotkeyHint[] = L"키를 클릭한 뒤 새 키 조합을 누르면 바로 적용되고, Backspace를 누르면 지워집니다.";
 struct SettingRow {
     int page;
     wchar_t icon;
@@ -743,6 +746,7 @@ constexpr SettingRow settingRows[] = {
     {1, L'\xE70F', L"번호 빼기 키", L"누른 채 드래그하면 번호 없는 사각형", IDC_PLAIN_BOX_KEY, 120, 260},
     {1, L'\xE70F', L"화살표 키", L"누른 채 드래그하면 화살표", IDC_ARROW_KEY, 120, 260},
     {1, L'\xE70F', L"모자이크 키", L"누른 채 드래그하면 모자이크", IDC_MOSAIC_KEY, 120, 260},
+    {1, L'\xE70F', L"글자 추출 키", L"누른 채 드래그하면 영역의 글자를 읽어 복사", IDC_OCR_KEY, 120, 260},
     {2, L'\xE714', L"녹화 후", L"멈춘 녹화를 넘기는 방법", IDC_SET_RECORD, 150, 160},
     {3, L'\xE740', L"전체 화면", L"화면 전체를 캡처합니다.", IDC_HOTKEY_FIRST, 190, 32},
     {3, L'\xE7A8', L"드래그 영역", L"드래그한 영역을 캡처합니다.", IDC_HOTKEY_FIRST + 1, 190, 32},
@@ -758,7 +762,8 @@ struct ModifierField {
 constexpr ModifierField modifierFields[] = {{IDC_STAMP_KEY, TextKey, SetTextKey},
                                             {IDC_PLAIN_BOX_KEY, PlainBoxKey, SetPlainBoxKey},
                                             {IDC_ARROW_KEY, ArrowKey, SetArrowKey},
-                                            {IDC_MOSAIC_KEY, MosaicKey, SetMosaicKey}};
+                                            {IDC_MOSAIC_KEY, MosaicKey, SetMosaicKey},
+                                            {IDC_OCR_KEY, OcrKey, SetOcrKey}};
 int settingsPage;  // reopens on the page last shown
 std::vector<std::pair<RECT, wchar_t>> settingCards;  // the shown page's cards and their icons
 HFONT textFont, noteFont, titleFont, iconFont, chevronFont;
@@ -766,8 +771,10 @@ bool hotkeyError;
 HWND hotField;  // the combo box or hotkey field under the pointer
 
 bool IsSwitch(int id) { return id == IDC_SET_AUTOSTART || id == IDC_SET_AUTOSAVE || id == IDC_SET_MASK; }
-bool IsCombo(int id) { return id == IDC_SET_RECORD || id == IDC_MOSAIC_KEY || (id >= IDC_STAMP_KEY && id <= IDC_ARROW_KEY); }
-bool IsHotkeyField(int id) { return id >= IDC_HOTKEY_FIRST && id < IDC_HOTKEY_FIRST + 4; }
+bool IsCombo(int id) { return id == IDC_SET_RECORD || id == IDC_MOSAIC_KEY || id == IDC_OCR_KEY || (id >= IDC_STAMP_KEY && id <= IDC_ARROW_KEY); }
+bool IsHotkeyField(int id) { return id >= IDC_HOTKEY_FIRST && id < IDC_HOTKEY_FIRST + captureHotkeyCount; }
+constexpr int secondHotkey = captureHotkeyCount / 2;  // a row's second hotkey field is its control + this
+constexpr int hotkeyIconWidth = 30;  // the X or pencil at a hotkey field's right edge, at 96 DPI
 
 int TextKeyIndex(UINT key) {
     for (size_t i = 0; i < textKeys.size(); ++i) if (textKeys[i].first == key) return static_cast<int>(i);
@@ -821,13 +828,15 @@ void LayoutSettings(HWND dialog) {
     for (int n = 0; n < static_cast<int>(std::size(settingRows)); ++n) {
         const auto& row = settingRows[n];
         const bool show = row.page == settingsPage;
-        const RECT card{left, top, right, top + px(68) + (row.control == IDC_SET_COLOR ? px(40) : 0)};
+        const bool twoRows = row.control == IDC_SET_COLOR || IsHotkeyField(row.control);
+        const RECT card{left, top, right, top + px(68) + (twoRows ? px(40) : 0)};
         const bool combo = row.height > 100;
         const int width = px(row.width), height = px(row.height), controlTop = top + (px(68) - (combo ? px(32) : height)) / 2;
         const int textLeft = left + px(56), textRight = card.right - px(32) - width;
         place(IDC_SET_LABEL + 2 * n, textLeft, top + px(13), textRight - textLeft, px(22), show);
         place(IDC_SET_LABEL + 2 * n + 1, textLeft, top + px(36), textRight - textLeft, px(20), show);
         place(row.control, card.right - px(16) - width, controlTop, width, height, show);
+        if (IsHotkeyField(row.control)) place(row.control + secondHotkey, card.right - px(16) - width, controlTop + px(40), width, height, show);
         if (row.control == IDC_SET_COLOR) {
             for (int i = 0; i < static_cast<int>(palette.size()); ++i) place(IDC_SET_PALETTE + i, textLeft + i * px(36), top + px(66), px(30), px(30), show);
         }
@@ -964,15 +973,17 @@ void PaintField(HWND field, HDC dc, RECT box) {
         SetTextColor(dc, noteColor);
         DrawTextW(dc, &chevron, 1, &glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     } else {
-        // PowerToys' shortcut look: the keys as caps on the right, then a pencil that says the field can be changed.
-        const wchar_t pencil = focus ? L'\xE765' : L'\xE70F';
-        RECT glyph{box.right - px(30), box.top, box.right - px(6), box.bottom};
+        // PowerToys' shortcut look: the keys as caps on the right, then an X that clears them (FieldProc), or a
+        // pencil while there is nothing to clear.
+        const auto parts = ChordParts(static_cast<WORD>(SendMessageW(field, HKM_GETHOTKEY, 0, 0)));
+        const wchar_t icon = !parts.empty() ? L'\xE711' : focus ? L'\xE765' : L'\xE70F';
+        RECT glyph{box.right - px(hotkeyIconWidth), box.top, box.right - px(6), box.bottom};
         SelectObject(dc, chevronFont);
         SetTextColor(dc, focus ? accentColor : noteColor);
-        DrawTextW(dc, &pencil, 1, &glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        DrawTextW(dc, &icon, 1, &glyph, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         SelectObject(dc, textFont);
         const int right = glyph.left - px(2);
-        if (const auto parts = ChordParts(static_cast<WORD>(SendMessageW(field, HKM_GETHOTKEY, 0, 0))); parts.empty()) {
+        if (parts.empty()) {
             RECT label{box.left + px(12), box.top, right, box.bottom};
             SetTextColor(dc, focus ? accentColor : noteColor);
             DrawTextW(dc, focus ? L"키를 누르세요" : L"없음", -1, &label, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1040,6 +1051,17 @@ LRESULT CALLBACK FieldProc(HWND field, UINT message, WPARAM wParam, LPARAM lPara
         if (hotField == field) hotField = nullptr;
         InvalidateRect(field, nullptr, FALSE);
         break;
+    case WM_LBUTTONDOWN:
+        // The X beside a hotkey clears it without starting to record a new one.
+        if (IsHotkeyField(GetDlgCtrlID(field)) && SendMessageW(field, HKM_GETHOTKEY, 0, 0)) {
+            RECT box{};
+            GetClientRect(field, &box);
+            if (GET_X_LPARAM(lParam) >= box.right - geometry::UiPixels(hotkeyIconWidth, GetDpiForWindow(field))) {
+                SetHotkeyField(field, 0);
+                return 0;
+            }
+        }
+        break;
     }
     return DefSubclassProc(field, message, wParam, lParam);
 }
@@ -1063,12 +1085,14 @@ void CreateSettingsControls(HWND dialog) {
         else if (row.control == IDC_SET_COLOR) make(L"BUTTON", L"직접 선택…", BS_PUSHBUTTON | field, row.control);
         else if (row.control == IDC_SET_UPDATE) make(L"BUTTON", L"업데이트 확인", BS_PUSHBUTTON | field, row.control);
         else if (IsHotkeyField(row.control)) {
-            const HWND hotkey = make(HOTKEY_CLASSW, L"", field, row.control);
-            // The class adds a sunken edge outside the client area that FieldProc's face cannot cover.
-            SetWindowLongPtrW(hotkey, GWL_EXSTYLE, GetWindowLongPtrW(hotkey, GWL_EXSTYLE) & ~(WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
-            SetWindowLongPtrW(hotkey, GWL_STYLE, GetWindowLongPtrW(hotkey, GWL_STYLE) & ~WS_BORDER);
-            SetWindowPos(hotkey, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-            SetWindowSubclass(hotkey, FieldProc, 2, 0);
+            for (const int id : {row.control, row.control + secondHotkey}) {
+                const HWND hotkey = make(HOTKEY_CLASSW, L"", field, id);
+                // The class adds a sunken edge outside the client area that FieldProc's face cannot cover.
+                SetWindowLongPtrW(hotkey, GWL_EXSTYLE, GetWindowLongPtrW(hotkey, GWL_EXSTYLE) & ~(WS_EX_CLIENTEDGE | WS_EX_STATICEDGE));
+                SetWindowLongPtrW(hotkey, GWL_STYLE, GetWindowLongPtrW(hotkey, GWL_STYLE) & ~WS_BORDER);
+                SetWindowPos(hotkey, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                SetWindowSubclass(hotkey, FieldProc, 2, 0);
+            }
         }
         else {
             const HWND combo = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | field, row.control);
@@ -1109,7 +1133,7 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
         GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor);
         SetWindowPos(dialog, nullptr, monitor.rcWork.left, monitor.rcWork.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         const UINT dpi = GetDpiForWindow(dialog);
-        RECT frame{0, 0, geometry::UiPixels(780, dpi), geometry::UiPixels(560, dpi)};  // fits the 주석 page's six cards
+        RECT frame{0, 0, geometry::UiPixels(780, dpi), geometry::UiPixels(632, dpi)};  // fits the 주석 page's seven cards
         AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(dialog, GWL_STYLE)), FALSE,
                                  static_cast<DWORD>(GetWindowLongPtrW(dialog, GWL_EXSTYLE)), dpi);
         const int width = frame.right - frame.left, height = frame.bottom - frame.top;
@@ -1216,7 +1240,7 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
             if (code == BN_CLICKED) SetAnnotationColor(palette[id - IDC_SET_PALETTE]);
             return TRUE;
         }
-        if (id >= IDC_HOTKEY_FIRST && id < IDC_HOTKEY_FIRST + 4) {
+        if (IsHotkeyField(id)) {
             const auto chord = static_cast<WORD>(SendDlgItemMessageW(dialog, id, HKM_GETHOTKEY, 0, 0));
             if (code != EN_CHANGE || (!LOBYTE(chord) && HIBYTE(chord))) return TRUE;  // only modifiers held so far
             const wchar_t* error = SetCaptureHotkey(id - IDC_HOTKEY_FIRST, chord);

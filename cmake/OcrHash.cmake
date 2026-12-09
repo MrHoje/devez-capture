@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.21)
+file(SHA256 "${bundle}" digest)
+get_filename_component(directory "${header}" DIRECTORY)
+file(MAKE_DIRECTORY "${directory}")
+file(CONFIGURE OUTPUT "${header}" CONTENT "#pragma once\n#define DEVEZ_OCR_SHA256 L\"@digest@\"\n" @ONLY)
