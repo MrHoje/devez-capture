@@ -18,8 +18,10 @@
 #define IDC_SET_UPDATE 1406
 #define IDC_SET_AUTOSTART 1407
 #define IDC_SET_TITLE 1408
+#define IDC_SET_OCR_BACKDROP 1409
 // IDC_SET_PAGE + 0..4 are the side menu items, IDC_SET_PALETTE + 0..7 the color swatches.
 #define IDC_SET_PAGE 1410
 #define IDC_SET_PALETTE 1420
+#define IDC_SET_OCR_BACKDROP_VALUE 1430
 // Card labels are IDC_SET_LABEL + 2 * row (title) and + 1 (description).
 #define IDC_SET_LABEL 1500

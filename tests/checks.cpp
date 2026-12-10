@@ -305,7 +305,7 @@ void CheckOcrOverlay() {
                            ReadWord{{14, 30, 46, 37}, L"둘째 줄", 1}};
     const auto lines = GroupOcrLines(words);
     const RECT canvas{0, 0, size.cx, size.cy};
-    PaintOcrOverlay(dc, canvas, size, words, lines, -1, -1);
+    PaintOcrOverlay(dc, canvas, size, words, lines, -1, -1, defaultOcrBackdropPercent);
     GdiFlush();
     const auto at = [&](int x, int y) { return pixels[y * size.cx + x] & 0xffffff; };
     Check(lines.size() == 2 && lines.front().end == 2 && Same(lines.front().bounds, {15, 13, 45, 20}),
@@ -315,11 +315,22 @@ void CheckOcrOverlay() {
           darkBackdrop >= 0x434343 && lightBackdrop <= 0x999999,
           "recognition tints light and dark backgrounds and keeps text lines intact");
     std::copy(captured.begin(), captured.end(), pixels);
-    PaintOcrOverlay(dc, canvas, size, words, lines, 0, 0);
+    PaintOcrOverlay(dc, canvas, size, words, lines, 0, 0, defaultOcrBackdropPercent);
     GdiFlush();
     Check(at(19, 16) != 0x202020 && at(19, 16) != at(18, 16) && at(32, 16) == 0xe8e8e8 &&
           at(10, 11) == darkBackdrop && at(11, 11) == lightBackdrop,
           "selection tints its text range and keeps the backdrop tint stable");
+    const auto selectedInk = at(19, 16);
+    std::copy(captured.begin(), captured.end(), pixels);
+    PaintOcrOverlay(dc, canvas, size, words, lines, 0, 0, 0);
+    GdiFlush();
+    Check(at(10, 11) == 0x1c1c1c && at(11, 11) == 0xe8e8e8 && at(19, 16) == selectedInk,
+          "zero backdrop percent preserves the source and still tints selected words");
+    std::copy(captured.begin(), captured.end(), pixels);
+    PaintOcrOverlay(dc, canvas, size, words, lines, -1, -1, 100);
+    GdiFlush();
+    Check(at(10, 11) == 0x606060 && at(11, 11) == 0x606060 && at(19, 16) == 0x202020,
+          "maximum backdrop percent covers only the pixels outside recognized lines");
     SelectObject(dc, old);
     DeleteDC(dc);
 }

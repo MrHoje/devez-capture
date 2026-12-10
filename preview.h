@@ -53,3 +53,5 @@ inline constexpr bool IsOcrKey(UINT key) {
 }
 UINT OcrKey();
 void SetOcrKey(UINT key);
+int OcrBackdropPercent();
+bool SetOcrBackdropPercent(int percent);

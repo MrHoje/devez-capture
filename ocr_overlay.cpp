@@ -16,7 +16,7 @@ std::vector<OcrLine> GroupOcrLines(std::span<const ReadWord> words) {
 }
 
 void PaintOcrOverlay(HDC dc, RECT canvas, SIZE source, std::span<const ReadWord> words,
-                     std::span<const OcrLine> lines, int anchor, int focus) {
+                     std::span<const OcrLine> lines, int anchor, int focus, int backdropPercent) {
     if (lines.empty()) return;
     const int state = SaveDC(dc);
     if (!state) return;
@@ -30,14 +30,14 @@ void PaintOcrOverlay(HDC dc, RECT canvas, SIZE source, std::span<const ReadWord>
                               tint, 0, 0, 1, 1, {AC_SRC_OVER, 0, opacity, 0});
         };
         // Tint around the detected lines and leave their captured pixels at full contrast.
-        if (const int backdrop = SaveDC(dc)) {
+        if (const int backdrop = backdropPercent > 0 ? SaveDC(dc) : 0) {
             for (const auto& line : lines) {
                 auto band = geometry::ToCanvas(line.bounds, canvas, source);
                 InflateRect(&band, 2, 1);
                 ExcludeClipRect(dc, band.left, band.top, band.right, band.bottom);
             }
             SetPixelV(tint, 0, 0, RGB(96, 96, 96));
-            blend(canvas, 153);
+            blend(canvas, static_cast<BYTE>(MulDiv(backdropPercent, 255, 100)));
             RestoreDC(dc, backdrop);
         }
         if (anchor >= 0 && focus >= 0) {

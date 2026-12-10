@@ -731,6 +731,7 @@ struct SettingRow {
 constexpr SettingRow settingRows[] = {
     {0, L'\xE7E8', L"Windows 시작 시 자동 실행", L"로그인하면 알림 영역에서 대기합니다.", IDC_SET_AUTOSTART, 88, 28},
     {0, L'\xE8B7', L"이미지 바로 저장", L"캡처마다 PNG로 폴더에 저장합니다.", IDC_SET_AUTOSAVE, 88, 28},
+    {0, L'\xE70F', L"글자 추출 배경 가림", L"0%로 설정하면 배경을 원래 밝기로 표시합니다.", IDC_SET_OCR_BACKDROP, 176, 30},
     {1, L'\xE790', L"주석 색상", L"사각형, 화살표, 스탬프, 녹화 테두리 색", IDC_SET_COLOR, 110, 32},
     {1, L'\xEA18', L"개인정보 자동 가림", L"주민등록번호, 전화번호 등을 검게 가립니다.", IDC_SET_MASK, 88, 28},
     {1, L'\xE70F', L"스탬프 키", L"누른 채 클릭하면 번호 스탬프", IDC_STAMP_KEY, 120, 260},
@@ -778,6 +779,12 @@ int TextKeyIndex(int id, UINT key) {
 
 void SyncPalette(HWND dialog) {
     for (size_t i = 0; i < palette.size(); ++i) CheckDlgButton(dialog, IDC_SET_PALETTE + static_cast<int>(i), palette[i] == AnnotationColor());
+}
+
+void SyncOcrBackdropSetting(HWND dialog) {
+    const int percent = OcrBackdropPercent();
+    SendDlgItemMessageW(dialog, IDC_SET_OCR_BACKDROP, TBM_SETPOS, TRUE, percent);
+    SetDlgItemTextW(dialog, IDC_SET_OCR_BACKDROP_VALUE, (std::to_wstring(percent) + L"%").c_str());
 }
 
 // (Re)creates the fonts for the dialog's DPI and hands them to every control.
@@ -830,7 +837,12 @@ void LayoutSettings(HWND dialog) {
         const int textLeft = left + px(56), textRight = card.right - px(32) - width;
         place(IDC_SET_LABEL + 2 * n, textLeft, top + px(13), textRight - textLeft, px(22), show);
         place(IDC_SET_LABEL + 2 * n + 1, textLeft, top + px(36), textRight - textLeft, px(20), show);
-        place(row.control, card.right - px(16) - width, controlTop, width, height, show);
+        const int controlLeft = card.right - px(16) - width;
+        const int valueWidth = row.control == IDC_SET_OCR_BACKDROP ? px(44) : 0;
+        place(row.control, controlLeft, controlTop, width - valueWidth, height, show);
+        if (valueWidth) {
+            place(IDC_SET_OCR_BACKDROP_VALUE, controlLeft + width - valueWidth, top + px(23), valueWidth, px(22), show);
+        }
         if (IsHotkeyField(row.control)) place(row.control + secondHotkey, card.right - px(16) - width, controlTop + px(40), width, height, show);
         if (row.control == IDC_SET_COLOR) {
             for (int i = 0; i < static_cast<int>(palette.size()); ++i) place(IDC_SET_PALETTE + i, textLeft + i * px(36), top + px(66), px(30), px(30), show);
@@ -1079,6 +1091,12 @@ void CreateSettingsControls(HWND dialog) {
         if (IsSwitch(row.control)) make(L"BUTTON", row.title, BS_AUTOCHECKBOX | field, row.control);
         else if (row.control == IDC_SET_COLOR) make(L"BUTTON", L"직접 선택…", BS_PUSHBUTTON | field, row.control);
         else if (row.control == IDC_SET_UPDATE) make(L"BUTTON", L"업데이트 확인", BS_PUSHBUTTON | field, row.control);
+        else if (row.control == IDC_SET_OCR_BACKDROP) {
+            const HWND slider = make(TRACKBAR_CLASSW, row.title, TBS_NOTICKS | field, row.control);
+            SendMessageW(slider, TBM_SETRANGE, FALSE, MAKELPARAM(0, 100));
+            SendMessageW(slider, TBM_SETPAGESIZE, 0, 10);
+            make(L"STATIC", L"", SS_RIGHT | SS_NOPREFIX, IDC_SET_OCR_BACKDROP_VALUE);
+        }
         else if (IsHotkeyField(row.control)) {
             for (const int id : {row.control, row.control + secondHotkey}) {
                 const HWND hotkey = make(HOTKEY_CLASSW, L"", field, id);
@@ -1142,6 +1160,7 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
         CheckDlgButton(dialog, IDC_SET_AUTOSAVE, AutoSaveEnabled());
         CheckDlgButton(dialog, IDC_SET_MASK, AutoMaskEnabled());
         SyncPalette(dialog);
+        SyncOcrBackdropSetting(dialog);
         for (const auto& field : modifierFields) SendDlgItemMessageW(dialog, field.id, CB_SETCURSEL, TextKeyIndex(field.id, field.get()), 0);
         SendDlgItemMessageW(dialog, IDC_SET_RECORD, CB_SETCURSEL, RecordToClipboard(), 0);
         UseHotkeyFields(dialog);
@@ -1168,8 +1187,9 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
     case WM_CTLCOLORSTATIC: {
         const auto dc = reinterpret_cast<HDC>(wParam);
         const int id = GetDlgCtrlID(reinterpret_cast<HWND>(lParam));
-        const bool onCard = id >= IDC_SET_LABEL;
-        const bool note = id == IDC_HOTKEY_ERROR || (onCard && (id - IDC_SET_LABEL) % 2);
+        const bool label = id >= IDC_SET_LABEL;
+        const bool onCard = label || id == IDC_SET_OCR_BACKDROP || id == IDC_SET_OCR_BACKDROP_VALUE;
+        const bool note = id == IDC_HOTKEY_ERROR || (label && (id - IDC_SET_LABEL) % 2);
         SetTextColor(dc, id == IDC_HOTKEY_ERROR && hotkeyError ? RGB(196, 43, 28) : note ? noteColor : inkColor);
         SetBkColor(dc, onCard ? cardColor : pageColor);
         SetDCBrushColor(dc, onCard ? cardColor : pageColor);
@@ -1178,6 +1198,14 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
     case WM_CTLCOLORLISTBOX:  // the combo boxes' drop-down lists
         SetDCBrushColor(reinterpret_cast<HDC>(wParam), cardColor);
         return reinterpret_cast<INT_PTR>(GetStockObject(DC_BRUSH));
+    case WM_HSCROLL: {
+        const auto slider = reinterpret_cast<HWND>(lParam);
+        if (!slider || slider != GetDlgItem(dialog, IDC_SET_OCR_BACKDROP)) return FALSE;
+        const int percent = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
+        if (!SetOcrBackdropPercent(percent)) Notify(L"설정을 저장하지 못했습니다");
+        SyncOcrBackdropSetting(dialog);
+        return TRUE;
+    }
     case WM_MEASUREITEM: {  // sent once on creation, before the fonts; ApplySettingsFonts sets the real heights
         auto& item = *reinterpret_cast<MEASUREITEMSTRUCT*>(lParam);
         item.itemHeight = geometry::UiPixels(item.itemID == static_cast<UINT>(-1) ? 26 : 28, GetDpiForWindow(dialog));
@@ -1471,7 +1499,7 @@ int WINAPI wWinMain(HINSTANCE module, HINSTANCE, PWSTR, int) {
     }
 
     instance = module;
-    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_HOTKEY_CLASS};
+    const INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_HOTKEY_CLASS | ICC_BAR_CLASSES};
     InitCommonControlsEx(&controls);
     LoadAppFont(module);
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");

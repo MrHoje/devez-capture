@@ -28,7 +28,10 @@ using geometry::ToImage;
 constexpr wchar_t previewClass[] = L"DevezCapture.Preview";
 wchar_t capturedAt[20]{};  // 제목 맨 앞에 보이는 캡처 시각 "YYYY-MM-DD HH:MM:SS"
 
+std::wstring titleStatus;  // the title after the capture time; the status bar shows it after the turn buttons
+
 void SetTitle(HWND window, std::wstring_view status = {}) {
+    titleStatus = status;
     std::wstring title = capturedAt;
     if (!status.empty()) title.append(L" · ").append(status);
     SetWindowTextW(window, title.c_str());
@@ -52,6 +55,7 @@ constexpr wchar_t plainBoxKey[] = L"PlainBoxKey";
 constexpr wchar_t arrowKey[] = L"ArrowKey";
 constexpr wchar_t mosaicKey[] = L"MosaicKey";
 constexpr wchar_t ocrKey[] = L"OcrKey";
+constexpr wchar_t ocrBackdropKey[] = L"OcrBackdropPercent";
 constexpr COLORREF emptyArea = RGB(232, 232, 232);  // gray only: the image shadow is mixed from its red channel
 constexpr COLORREF selectionFrame = RGB(0, 120, 215);
 constexpr COLORREF windowBorder = RGB(112, 112, 112);
@@ -65,6 +69,7 @@ constexpr UINT editorReflow = WM_APP + 4;
 constexpr UINT maskFound = WM_APP + 5;
 constexpr UINT previewPresented = WM_APP + 6;
 constexpr UINT ocrFound = WM_APP + 7;
+constexpr UINT sizeEntered = WM_APP + 8;  // wParam: TRUE applies the typed size, FALSE drops it
 
 enum class Tool { None, Box, Text, Stamp, Mask, Arrow, Mosaic };
 
@@ -75,6 +80,7 @@ struct OcrResult {
 unsigned ocrRequest;  // cancelling or changing captures invalidates an in-flight result
 enum class OcrPhase { Off, WaitForMask, Reading, Selecting };
 OcrPhase ocrPhase;
+int ocrBackdropPercent = defaultOcrBackdropPercent;
 std::vector<ReadWord> ocrWords;
 std::vector<OcrLine> ocrLines;
 int ocrAnchor = -1, ocrFocus = -1;  // the selection runs between these word indexes; -1 is none
@@ -147,12 +153,41 @@ static_assert(Normalized(RotatedRect({0, 0, 1, 1}, {4, 2}, true)).left == 1 &&
               Normalized(RotatedRect({0, 0, 1, 1}, {4, 2}, false)).top == 3 &&
               RotatedRect({0, 0, 3, 1}, {4, 2}, true).right == 1 &&
               RotatedPoint(RotatedPoint({3, 1}, {4, 2}, true), {2, 4}, false).x == 3);
+// Typed sizes: "W x H" (x, X, ×, * or a comma between), or a width alone keeping the shape; {} when it is not one.
+constexpr SIZE ParseSize(std::wstring_view text, SIZE current) {
+    LONG numbers[2]{};
+    int count = 0;
+    bool digits = false;
+    for (const wchar_t c : text) {
+        if (c >= L'0' && c <= L'9') {
+            if (count == 2 || numbers[count] > 100000) return {};
+            numbers[count] = numbers[count] * 10 + (c - L'0');
+            digits = true;
+        } else if (c == L' ') {
+            continue;
+        } else if ((c == L'x' || c == L'X' || c == L'×' || c == L'*' || c == L',') && digits && count == 0) {
+            ++count;
+            digits = false;
+        } else return {};
+    }
+    if (!digits || current.cx <= 0) return {};
+    const LONG width = numbers[0];
+    const LONG height = count ? numbers[1] : static_cast<LONG>((static_cast<long long>(current.cy) * width + current.cx / 2) / current.cx);
+    if (width < 1 || height < 1 || width > 16384 || height > 16384) return {};
+    return {width, height};
+}
 
-enum class Change { Add, Remove, Edit };
+static_assert(ParseSize(L"1280 x 720", {1920, 1080}).cy == 720 && ParseSize(L"960", {1920, 1080}).cy == 540 &&
+              ParseSize(L"800×600", {1, 1}).cx == 800 && ParseSize(L"0x5", {1, 1}).cx == 0 && ParseSize(L"x5", {1, 1}).cx == 0 &&
+              ParseSize(L"5x", {1, 1}).cx == 0 && ParseSize(L"20000", {1, 1}).cx == 0 && ParseSize(L"12a", {1, 1}).cx == 0);
+
+enum class Change { Add, Remove, Edit, Image };
 struct UndoEntry {
     Change change;
-    int index;
+    int index;  // Image: 0 or 1 for a turn left or right, which keeps no pixels; -1 otherwise
     Annotation before;
+    std::unique_ptr<Image> image;  // Image: the capture before a crop, border or resize
+    std::vector<Annotation> notes;  // Image: every note as it was
 };
 
 struct PaintBitmap {
@@ -173,6 +208,7 @@ struct PaintBitmap {
 
 std::unique_ptr<Image> latest;
 bool captureExcluded;
+bool basicFrame;  // DWM has not drawn the frame since SetPreviewCaptureExcluded turned it off
 std::unique_ptr<Image> fittedView;  // latest shrunk to the fitted canvas; see FittedImage
 DragOutline draftGuide;
 std::vector<Annotation> annotations;
@@ -293,6 +329,11 @@ bool updateAvailable;
 constexpr int updateWidth = 88;  // icon plus the "업데이트" label
 std::array<RECT, 2> rotateButtons{};  // turn left, turn right: where the status bar last drew them, empty when hidden
 int hotRotate = -1;
+RECT sizeLabel{};  // where the status bar last drew the image size; double-clicking it types a new size
+HWND sizeEditor;
+HFONT sizeEditorFont;
+int cropHandle = -1;  // image handle being dragged, in handleSides order
+RECT cropFrame{};  // the area the drag keeps, in client pixels
 // Resize handles clockwise from the top-left corner, as the side each one pulls.
 constexpr std::array<POINT, 8> handleSides{{{-1, -1}, {0, -1}, {1, -1}, {1, 0}, {1, 1}, {0, 1}, {-1, 1}, {-1, 0}}};
 struct Adjustment {
@@ -657,39 +698,49 @@ void PaintStatusBar(HDC dc, HWND window, RECT dirty) {
             x += width + margin;
         }
     }
-    wchar_t title[180]{};
-    GetWindowTextW(window, title, static_cast<int>(std::size(title)));
+    // The capture time and the size keep widths for their widest values, so the turn buttons never move.
     SelectObject(dc, regular);
+    const auto slot = [&](const wchar_t* widest) {
+        RECT measured{};
+        DrawTextW(dc, widest, -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        const RECT at{left.left, bar.top, std::min(left.right, left.left + measured.right), bar.bottom};
+        left.left = at.right + margin * 2;
+        return at;
+    };
     SetTextColor(dc, RGB(27, 27, 27));
-    RECT measured{};
-    DrawTextW(dc, title, -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-    DrawTextW(dc, title, -1, &left, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-    left.left += measured.right + margin * 2;
+    RECT time = slot(L"8888-88-88 88:88:88");
+    DrawTextW(dc, capturedAt, -1, &time, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     rotateButtons = {};
+    sizeLabel = {};
     if (latest && left.left < left.right) {
         const auto image = ImageSize(*latest);
         const auto canvas = Canvas(window);
         const std::wstring size = std::to_wstring(image.cx) + L" × " + std::to_wstring(image.cy) + L"    " +
                                   std::to_wstring(MulDiv(canvas.right - canvas.left, 100, image.cx)) + L"%";
         SetTextColor(dc, RGB(107, 107, 107));
-        DrawTextW(dc, size.c_str(), -1, &left, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        sizeLabel = slot(L"88888 × 88888    888%");
+        left.left -= margin;  // the buttons sit closer to the size they belong with
+        DrawTextW(dc, size.c_str(), -1, &sizeLabel, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
         // The turn buttons follow the size, drawn here like the tabs and clicked through RotateButtonAt.
-        RECT sized{};
-        DrawTextW(dc, size.c_str(), -1, &sized, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
         if (HFONT arrows = CreateFontW(-UiScale(window, 16), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
                                        CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Symbol")) {
             SelectObject(dc, arrows);
             SetTextColor(dc, RGB(27, 27, 27));
             const LONG side = UiScale(window, 24), top = (bar.top + bar.bottom - side) / 2;
-            LONG x = left.left + sized.right + margin;
+            LONG x = left.left;
             for (int i = 0; i < 2 && x + side <= left.right; ++i, x += side + UiScale(window, 2)) {
                 rotateButtons[i] = {x, top, x + side, top + side};
                 if (i == hotRotate) FillRounded(dc, rotateButtons[i], UiScale(window, 4), RGB(229, 229, 229), RGB(229, 229, 229));
                 DrawTextW(dc, i ? L"\x21BB" : L"\x21BA", 1, &rotateButtons[i], DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
+            left.left = x + margin;
             SelectObject(dc, regular);
             DeleteObject(arrows);
         }
+    }
+    if (!titleStatus.empty() && left.left < left.right) {
+        SetTextColor(dc, RGB(27, 27, 27));
+        DrawTextW(dc, titleStatus.c_str(), -1, &left, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     SelectObject(dc, originalFont);
     DeleteObject(regular);
@@ -727,6 +778,13 @@ RECT Viewport(HWND window) {
     return client;
 }
 
+// Where the fitted image goes: a margin inside the viewport keeps the image's crop handles whole.
+RECT FitArea(HWND window) {
+    RECT area = Viewport(window);
+    InflateRect(&area, -UiScale(window, 12), -UiScale(window, 12));
+    return area;
+}
+
 // The larger of the monitor's short side and the 1080 the image would need to fit the window at 1:1, so a
 // multi-monitor capture shrunk to fit still shows boxes and stamps at the usual size.
 LONG ScreenShortSide() {
@@ -736,7 +794,7 @@ LONG ScreenShortSide() {
                     : 1080;
     if (latest) {
         const auto image = ImageSize(*latest);
-        const auto fit = geometry::FitImage(image, Viewport(preview));
+        const auto fit = geometry::FitImage(image, FitArea(preview));
         if (fit.right > fit.left) side = std::max<LONG>(side, MulDiv(1080, image.cx, fit.right - fit.left));
     }
     return side;
@@ -760,7 +818,7 @@ bool panning;
 
 RECT Canvas(HWND window) {
     if (!latest) return {};
-    return IsRectEmpty(&zoomView) ? geometry::FitImage(ImageSize(*latest), Viewport(window)) : zoomView;
+    return IsRectEmpty(&zoomView) ? geometry::FitImage(ImageSize(*latest), FitArea(window)) : zoomView;
 }
 
 // Scale the image rect to `width` keeping the pixel under `anchor` in place, then keep the viewport covered.
@@ -1055,11 +1113,53 @@ void DeleteNote(int index) {
     ScheduleAutoCopy();
 }
 
+// A quarter turn of the pixels; empty when the copy cannot be made.
+std::unique_ptr<Image> Turned(const Image& source, bool clockwise) {
+    const auto size = ImageSize(source);
+    auto image = std::make_unique<Image>(SIZE{size.cy, size.cx});
+    if (!image->pixels) return {};
+    const auto* in = static_cast<const DWORD*>(source.pixels);
+    auto* out = static_cast<DWORD*>(image->pixels);
+    for (LONG y = 0; y < size.cy; ++y) {
+        for (LONG x = 0; x < size.cx; ++x) {
+            // Where RotatedRect puts this pixel's square; checked by the static_assert beside it.
+            const LONG left = clockwise ? size.cy - 1 - y : y, top = clockwise ? x : size.cx - 1 - x;
+            out[static_cast<size_t>(top) * size.cy + left] = in[static_cast<size_t>(y) * size.cx + x];
+        }
+    }
+    return image;
+}
+
+// Puts a new image in place of the shown one and returns the old; its words and a read still running no longer match.
+std::unique_ptr<Image> ReplaceShown(std::unique_ptr<Image> image) {
+    auto old = std::exchange(latest, std::move(image));
+    CloseOcrText();
+    ++ocrRequest;
+    fittedView.reset();
+    zoomView = {};
+    tabs[activeTab].thumb = MakeThumb(preview, *latest);
+    return old;
+}
+
 void UndoNote() {
     if (history.empty()) return;
     auto entry = std::move(history.back());
     history.pop_back();
     wheelNote = -1;
+    if (entry.change == Change::Image) {
+        // Undo pops in order, so older steps' notes are already back in these coordinates.
+        auto image = entry.image ? std::move(entry.image) : Turned(*latest, entry.index == 0);
+        if (!image) {
+            history.push_back(std::move(entry));
+            return;
+        }
+        ReplaceShown(std::move(image));
+        annotations = std::move(entry.notes);
+        selected = -1;
+        InvalidateRect(preview, nullptr, FALSE);
+        ScheduleAutoCopy();
+        return;
+    }
     const auto at = annotations.begin() + entry.index;
     switch (entry.change) {
     case Change::Add:
@@ -1067,6 +1167,7 @@ void UndoNote() {
         break;
     case Change::Remove: annotations.insert(at, std::move(entry.before)); break;
     case Change::Edit: *at = std::move(entry.before); break;
+    case Change::Image: break;
     }
     selected = -1;
     InvalidateRect(preview, nullptr, FALSE);
@@ -1674,6 +1775,18 @@ int HandleAt(POINT point) {
     return -1;
 }
 
+// The image's own handles, which crop it; hidden while text is read or typed.
+int CropHandleAt(HWND window, POINT point) {
+    const auto canvas = Canvas(window);
+    const auto viewport = Viewport(window);
+    if (ocrPhase != OcrPhase::Off || editor || IsRectEmpty(&canvas) || !PtInRect(&viewport, point)) return -1;
+    for (int i = 0; i < static_cast<int>(handleSides.size()); ++i) {
+        const auto grab = HandleRect(canvas, i, UiScale(window, 5));
+        if (PtInRect(&grab, point)) return i;
+    }
+    return -1;
+}
+
 // Moves only the edges a handle pulls, keeping at least one pixel inside the image.
 constexpr RECT ResizeEdges(RECT bounds, POINT side, LONG dx, LONG dy, SIZE image) {
     if (side.x < 0) bounds.left = std::clamp(bounds.left + dx, 0L, bounds.right - 1);
@@ -1797,7 +1910,7 @@ void ZoomAt(HWND window, POINT anchor, int steps) {
     if (!latest) return;
     const auto viewport = Viewport(window);
     const auto image = ImageSize(*latest);
-    const auto fit = geometry::FitImage(image, viewport);
+    const auto fit = geometry::FitImage(image, FitArea(window));
     const auto view = Canvas(window);
     if (IsRectEmpty(&fit) || IsRectEmpty(&view)) return;
     const LONG current = view.right - view.left, fitWidth = fit.right - fit.left;
@@ -1857,28 +1970,50 @@ void PaintPreview(HDC dc, HWND window, RECT dirty) {
     for (size_t i = 0; i < annotations.size(); ++i) {
         if (!editor || i != static_cast<size_t>(selected)) DrawAnnotation(dc, annotations[i], canvas, size);
     }
+    const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    const auto drawHandle = [&](RECT handle) {
+        SetDCBrushColor(dc, RGB(255, 255, 255));
+        FillRect(dc, &handle, brush);
+        SetDCBrushColor(dc, RGB(0, 0, 0));
+        FrameRect(dc, &handle, brush);
+    };
+    if (ocrPhase == OcrPhase::Off && !editor) {
+        // The image's own handles crop it; while one is dragged, the part to cut away is dimmed and the part to add is white.
+        const auto frame = cropHandle >= 0 ? cropFrame : canvas;
+        if (cropHandle >= 0) {
+            const int added = SaveDC(dc);
+            ExcludeClipRect(dc, canvas.left, canvas.top, canvas.right, canvas.bottom);
+            SetDCBrushColor(dc, RGB(255, 255, 255));
+            FillRect(dc, &frame, brush);
+            RestoreDC(dc, added);
+        }
+        PaintBitmap shade;
+        if (cropHandle >= 0 && shade.Create(dc, 1, 1)) {
+            SetPixelV(shade.dc, 0, 0, RGB(0, 0, 0));
+            const int kept = SaveDC(dc);
+            ExcludeClipRect(dc, frame.left, frame.top, frame.right, frame.bottom);
+            GdiAlphaBlend(dc, canvas.left, canvas.top, canvas.right - canvas.left, canvas.bottom - canvas.top,
+                          shade.dc, 0, 0, 1, 1, {AC_SRC_OVER, 0, 128, 0});
+            RestoreDC(dc, kept);
+        }
+        for (int i = 0; i < static_cast<int>(handleSides.size()); ++i) drawHandle(HandleRect(frame, i, UiScale(window, 3)));
+    }
     if (ocrPhase == OcrPhase::Off && !editor && selected >= 0 && selected < static_cast<int>(annotations.size())) {
         const auto border = SelectionFrame(canvas);
-        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
         // Boxes and arrows already outline themselves, so only other notes get the blue selection frame.
         if (annotations[selected].tool != Tool::Box && annotations[selected].tool != Tool::Arrow) {
             SetDCBrushColor(dc, selectionFrame);
             FrameRect(dc, &border, brush);
         }
         for (int i = 0; i < static_cast<int>(handleSides.size()); ++i) {
-            if (!HasHandle(i)) continue;
-            const auto handle = HandleRect(border, i, UiScale(window, 3));
-            SetDCBrushColor(dc, RGB(255, 255, 255));
-            FillRect(dc, &handle, brush);
-            SetDCBrushColor(dc, RGB(0, 0, 0));
-            FrameRect(dc, &handle, brush);
+            if (HasHandle(i)) drawHandle(HandleRect(border, i, UiScale(window, 3)));
         }
     }
     if (editor) {
         const auto bounds = ToCanvas(annotations[selected].bounds, canvas, size);
         if (!IsRectEmpty(&bounds)) DrawTextFrame(dc, bounds);
     }
-    PaintOcrOverlay(dc, canvas, size, ocrWords, ocrLines, ocrAnchor, ocrFocus);
+    PaintOcrOverlay(dc, canvas, size, ocrWords, ocrLines, ocrAnchor, ocrFocus, ocrBackdropPercent);
     RestoreDC(dc, state);
 }
 
@@ -1992,32 +2127,35 @@ void SwitchTab(HWND window, int index) {
     InvalidateRect(window, nullptr, FALSE);
 }
 
-// Turns the shown capture a quarter turn, notes and their undo steps included.
-void RotateShown(HWND window, bool clockwise) {
-    if (!latest || activeTab < 0) return;
-    // Masking still reads the unturned pixels, so its areas would land in the wrong place.
+// Masking still reads the old pixels, so its areas would land in the wrong place.
+bool ReadyToChangeImage(HWND window) {
+    if (!latest || activeTab < 0) return false;
     if (masking) {
-        SetTitle(window, L"개인정보를 가리는 중이라 돌릴 수 없습니다");
-        return;
+        SetTitle(window, L"개인정보를 가리는 중이라 이미지를 바꿀 수 없습니다");
+        return false;
     }
     FinishEditor(true);
     FinishAdjustment(false);
-    // Read words and a read still running belong to the unturned pixels.
-    CloseOcrText();
-    ++ocrRequest;
+    return true;
+}
+
+// Shows `image` as one undo step that restores `before`; a turn (0 left, 1 right) is undone by turning back, so its pixels are not kept.
+void ApplyImageStep(HWND window, std::unique_ptr<Image> image, std::vector<Annotation> before, int turn) {
+    auto old = ReplaceShown(std::move(image));
+    history.push_back({Change::Image, turn, {}, turn < 0 ? std::move(old) : nullptr, std::move(before)});
+    wheelNote = -1;
+    selected = -1;
+    ScheduleAutoCopy();
+    InvalidateRect(window, nullptr, FALSE);
+}
+
+void RotateShown(HWND window, bool clockwise) {
+    if (!ReadyToChangeImage(window)) return;
+    auto image = Turned(*latest, clockwise);
+    if (!image) return;
     const auto size = ImageSize(*latest);
-    auto image = std::make_unique<Image>(SIZE{size.cy, size.cx});
-    if (!image->pixels) return;
-    const auto* in = static_cast<const DWORD*>(latest->pixels);
-    auto* out = static_cast<DWORD*>(image->pixels);
-    for (LONG y = 0; y < size.cy; ++y) {
-        for (LONG x = 0; x < size.cx; ++x) {
-            // Where RotatedRect puts this pixel's square; checked by the static_assert beside it.
-            const LONG left = clockwise ? size.cy - 1 - y : y, top = clockwise ? x : size.cx - 1 - x;
-            out[static_cast<size_t>(top) * size.cy + left] = in[static_cast<size_t>(y) * size.cx + x];
-        }
-    }
-    const auto rotate = [size, clockwise](Annotation& note) {
+    auto before = annotations;
+    for (auto& note : annotations) {
         if (note.tool == Tool::Text) {
             // Text keeps its box and still reads level; only its middle moves.
             const LONG width = note.bounds.right - note.bounds.left, height = note.bounds.bottom - note.bounds.top;
@@ -2027,16 +2165,92 @@ void RotateShown(HWND window, bool clockwise) {
             note.bounds = RotatedRect(note.bounds, size, clockwise);
             if (note.tool != Tool::Arrow) note.bounds = Normalized(note.bounds);
         }
-    };
-    for (auto& note : annotations) rotate(note);
-    for (auto& entry : history) rotate(entry.before);
-    latest = std::move(image);
-    fittedView.reset();
-    zoomView = {};
-    wheelNote = -1;
-    tabs[activeTab].thumb = MakeThumb(window, *latest);
-    ScheduleAutoCopy();
-    InvalidateRect(window, nullptr, FALSE);
+    }
+    ApplyImageStep(window, std::move(image), std::move(before), clockwise ? 1 : 0);
+}
+
+// Keeps `area` of the capture, in image pixels; parts beyond its edges come in white.
+void ReframeShown(HWND window, RECT area) {
+    if (!ReadyToChangeImage(window)) return;
+    const SIZE size{area.right - area.left, area.bottom - area.top};
+    if (size.cx > 16384 || size.cy > 16384) {
+        SetTitle(window, L"이미지는 한 변이 16384px까지입니다");
+        return;
+    }
+    auto image = std::make_unique<Image>(size);
+    if (!image->pixels) return;
+    auto* out = static_cast<DWORD*>(image->pixels);
+    std::fill_n(out, static_cast<size_t>(size.cx) * size.cy, 0xFFFFFFFF);
+    const auto source = ImageSize(*latest);
+    const RECT whole{0, 0, source.cx, source.cy};
+    if (RECT kept{}; IntersectRect(&kept, &area, &whole)) {
+        for (LONG y = kept.top; y < kept.bottom; ++y) {
+            std::copy_n(static_cast<const DWORD*>(latest->pixels) + static_cast<size_t>(y) * source.cx + kept.left, kept.right - kept.left,
+                        out + static_cast<size_t>(y - area.top) * size.cx + (kept.left - area.left));
+        }
+    }
+    auto before = annotations;
+    for (auto& note : annotations) OffsetRect(&note.bounds, -area.left, -area.top);
+    ApplyImageStep(window, std::move(image), std::move(before), -1);
+}
+
+// Scales the capture and its notes to `size`.
+void ResizeShown(HWND window, SIZE size) {
+    if (!ReadyToChangeImage(window)) return;
+    const auto old = ImageSize(*latest);
+    if (size.cx == old.cx && size.cy == old.cy) return;
+    auto image = Shrink(*latest, size);
+    if (!image) return;
+    auto before = annotations;
+    const auto x = [&](LONG v) { return MulDiv(v, size.cx, old.cx); };
+    const auto y = [&](LONG v) { return MulDiv(v, size.cy, old.cy); };
+    for (auto& note : annotations) {
+        note.bounds = {x(note.bounds.left), y(note.bounds.top), x(note.bounds.right), y(note.bounds.bottom)};
+        // Lines, letters and mosaic blocks scale too, so the result looks the same, only larger or smaller.
+        if (note.size) note.size = std::max(1, MulDiv(note.size, size.cx + size.cy, old.cx + old.cy));
+    }
+    ApplyImageStep(window, std::move(image), std::move(before), -1);
+}
+
+// Enter applies and Esc or leaving drops; the box closes from the preview, never inside its own messages.
+LRESULT CALLBACK SizeEditProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam, UINT_PTR, DWORD_PTR) {
+    if (message == WM_KEYDOWN && (wParam == VK_RETURN || wParam == VK_ESCAPE)) {
+        PostMessageW(preview, sizeEntered, wParam == VK_RETURN, 0);
+        return 0;
+    }
+    if (message == WM_CHAR && (wParam == VK_RETURN || wParam == VK_ESCAPE)) return 0;  // no beep
+    if (message == WM_KILLFOCUS) PostMessageW(preview, sizeEntered, FALSE, 0);
+    return DefSubclassProc(window, message, wParam, lParam);
+}
+
+void OpenSizeEditor(HWND window) {
+    if (sizeEditor || !latest || IsRectEmpty(&sizeLabel)) return;
+    FinishEditor(true);
+    const auto size = ImageSize(*latest);
+    const auto text = std::to_wstring(size.cx) + L" x " + std::to_wstring(size.cy);
+    RECT box = sizeLabel;
+    InflateRect(&box, 0, -UiScale(window, 4));
+    sizeEditor = CreateWindowExW(0, L"EDIT", text.c_str(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL, box.left, box.top,
+                                 box.right - box.left, box.bottom - box.top, window, nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!sizeEditor) return;
+    sizeEditorFont = AppFont(UiScale(window, 12), CLEARTYPE_QUALITY);
+    SendMessageW(sizeEditor, WM_SETFONT, reinterpret_cast<WPARAM>(sizeEditorFont), FALSE);
+    SetWindowSubclass(sizeEditor, SizeEditProc, 1, 0);
+    SetFocus(sizeEditor);
+    SendMessageW(sizeEditor, EM_SETSEL, 0, -1);
+    SetTitle(window, L"너비 x 높이, 또는 너비만 입력하고 Enter");
+}
+
+void CloseSizeEditor(HWND window, bool apply) {
+    if (!sizeEditor) return;
+    const auto text = EditorText(sizeEditor);
+    DestroyWindow(std::exchange(sizeEditor, nullptr));
+    if (sizeEditorFont) DeleteObject(std::exchange(sizeEditorFont, nullptr));
+    SetFocus(window);
+    SetTitle(window);
+    if (!apply || !latest) return;
+    if (const auto size = ParseSize(text, ImageSize(*latest)); size.cx) ResizeShown(window, size);
+    else SetTitle(window, L"크기는 1~16384 사이 숫자로 입력하세요");
 }
 
 void CopyShown(HWND window) {
@@ -2173,8 +2387,13 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             }
         }
         return 0;
+    case WM_DWMNCRENDERINGCHANGED:
+        basicFrame = !wParam;
+        break;
     case WM_NCACTIVATE:
-        return DefWindowProcW(window, message, wParam, -1);
+        // Until DWM confirms it draws the frame again, DefWindowProc paints basic-theme caption buttons over the
+        // custom title bar even with -1; the active state is restored when DWM takes the frame back.
+        return basicFrame ? TRUE : DefWindowProcW(window, message, wParam, -1);
     case WM_GETMINMAXINFO: {
         DefWindowProcW(window, message, wParam, lParam);
         auto& limits = *reinterpret_cast<MINMAXINFO*>(lParam);
@@ -2307,6 +2526,14 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         FinishEditor(true);
         const auto canvas = Canvas(window);
+        // A selected note's handles win over the image's own where they overlap.
+        if (const int edge = HandleAt(point) < 0 ? CropHandleAt(window, point) : -1; edge >= 0) {
+            Select(-1);
+            cropHandle = edge;
+            cropFrame = canvas;
+            SetCapture(window);
+            return 0;
+        }
         if (GetKeyState(static_cast<int>(textModifier)) < 0) {
             // Stamp key + click stamps a number, even on top of other notes.
             Select(-1);
@@ -2401,6 +2628,15 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             OffsetRect(&zoomView, point.x - panFrom.x, point.y - panFrom.y);
             panFrom = point;
             ZoomAt(window, point, 0);
+        } else if (cropHandle >= 0) {
+            // Each side follows the pointer, past the image to add white, and keeps the area at least a pixel wide.
+            const auto side = handleSides[cropHandle];
+            const LONG x = GET_X_LPARAM(lParam), y = GET_Y_LPARAM(lParam);
+            if (side.x < 0) cropFrame.left = std::min(x, cropFrame.right - 1);
+            if (side.x > 0) cropFrame.right = std::max(x, cropFrame.left + 1);
+            if (side.y < 0) cropFrame.top = std::min(y, cropFrame.bottom - 1);
+            if (side.y > 0) cropFrame.bottom = std::max(y, cropFrame.top + 1);
+            InvalidateRect(window, nullptr, FALSE);
         } else if (adjustment.index >= 0) {
             UpdateAdjustment({GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)});
         } else if (draft.tool != Tool::None) {
@@ -2436,7 +2672,9 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             POINT point{};
             GetCursorPos(&point);
             ScreenToClient(window, &point);
-            if (const int handle = HandleAt(point); handle >= 0) {
+            int handle = HandleAt(point);
+            if (handle < 0) handle = CropHandleAt(window, point);
+            if (handle >= 0) {
                 const std::array cursors{IDC_SIZENWSE, IDC_SIZENS, IDC_SIZENESW, IDC_SIZEWE};
                 SetCursor(LoadCursorW(nullptr, cursors[handle % cursors.size()]));
                 return TRUE;
@@ -2472,6 +2710,20 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                                : PtInRect(&viewport, point) ? activeTab : -1;
             if (!dropped) SwitchTab(window, source);
             else if (target >= 0 && target != source) CombineTabs(window, target, source);
+            return 0;
+        }
+        if (!right && cropHandle >= 0) {
+            const auto canvas = Canvas(window);
+            const auto source = ImageSize(*latest);
+            // Not ToImage, which clamps to the image: the frame may reach past it.
+            const auto x = [&](LONG v) -> LONG { return MulDiv(v - canvas.left, source.cx, canvas.right - canvas.left); };
+            const auto y = [&](LONG v) -> LONG { return MulDiv(v - canvas.top, source.cy, canvas.bottom - canvas.top); };
+            const LONG left = x(cropFrame.left), top = y(cropFrame.top);
+            const RECT area{left, top, std::max(left + 1, x(cropFrame.right)), std::max(top + 1, y(cropFrame.bottom))};
+            cropHandle = -1;
+            ReleaseCapture();
+            if (area.left || area.top || area.right != source.cx || area.bottom != source.cy) ReframeShown(window, area);
+            InvalidateRect(window, nullptr, FALSE);
             return 0;
         }
         if (!right && adjustment.index >= 0) {
@@ -2535,7 +2787,14 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         return 0;
     }
+    case sizeEntered:
+        CloseSizeEditor(window, wParam != 0);
+        return 0;
     case WM_LBUTTONDBLCLK:
+        if (const POINT point{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)}; PtInRect(&sizeLabel, point)) {
+            OpenSizeEditor(window);
+            return 0;
+        }
         // The first click selected the note; double-clicking that same text opens it for editing.
         // Double-clicking a box toggles its solid fill instead.
         if (ocrPhase == OcrPhase::Off && !editor && adjustment.index < 0 && draft.tool == Tool::None && selected >= 0 &&
@@ -2550,6 +2809,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         return 0;
     case WM_CAPTURECHANGED:
+        if (std::exchange(cropHandle, -1) >= 0) InvalidateRect(window, nullptr, FALSE);
         panning = false;
         ocrSelecting = false;
         if (tabDragging) InvalidateRect(window, nullptr, FALSE);
@@ -2609,6 +2869,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         return 0;
     }
     case WM_CTLCOLOREDIT: {
+        if (reinterpret_cast<HWND>(lParam) == sizeEditor) break;  // plain colors; the note color is for notes
         const auto dc = reinterpret_cast<HDC>(wParam);
         // A white box makes the text being typed readable on any screenshot.
         SetTextColor(dc, noteColor);
@@ -2643,7 +2904,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             if (!control || wParam != 'S') return 0;
         }
         if (wParam == VK_ESCAPE) {
-            if (adjustment.index >= 0) FinishAdjustment(false);
+            if (cropHandle >= 0) ReleaseCapture();  // cancels the crop drag
+            else if (adjustment.index >= 0) FinishAdjustment(false);
             else if (selected >= 0) Select(-1);
             else DestroyWindow(window);
             return 0;
@@ -2808,6 +3070,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         if (KillTimer(window, autoCopyTimer) && !masking) CopyImage(window, false);
         preview = nullptr;
         captureExcluded = false;
+        basicFrame = false;
         latest.reset();
         fittedView.reset();
         ++maskGeneration;
@@ -2826,6 +3089,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         selected = -1;
         draft = {};
         draftGuide.Clear();
+        sizeEditor = nullptr;  // destroyed with the window
+        if (sizeEditorFont) DeleteObject(std::exchange(sizeEditorFont, nullptr));
         captionButtons = {};
         toolButtons = {};
         return 0;
@@ -2932,6 +3197,18 @@ void SetOcrKey(UINT key) {
     if (preview) InvalidateRect(preview, nullptr, FALSE);
 }
 
+int OcrBackdropPercent() { return ocrBackdropPercent; }
+
+bool SetOcrBackdropPercent(int percent) {
+    if (percent < 0 || percent > 100) return false;
+    if (percent == ocrBackdropPercent) return true;
+    const DWORD value = static_cast<DWORD>(percent);
+    if (RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, ocrBackdropKey, REG_DWORD, &value, sizeof(value)) != ERROR_SUCCESS) return false;
+    ocrBackdropPercent = percent;
+    if (preview) InvalidateRect(preview, nullptr, FALSE);
+    return true;
+}
+
 bool RegisterPreview(HINSTANCE instance) {
     DWORD bytes = sizeof(savedBounds);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, L"PreviewBounds", RRF_RT_REG_BINARY,
@@ -2950,6 +3227,10 @@ bool RegisterPreview(HINSTANCE instance) {
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, autoMaskKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS) {
         autoMask = value != 0;
     }
+    bytes = sizeof(value);
+    ocrBackdropPercent = RegGetValueW(HKEY_CURRENT_USER, settingsKey, ocrBackdropKey, RRF_RT_REG_DWORD,
+                                      nullptr, &value, &bytes) == ERROR_SUCCESS && value <= 100
+        ? static_cast<int>(value) : defaultOcrBackdropPercent;
     auto keys = defaultToolKeys;
     const std::array keyNames{textModifierKey, plainBoxKey, arrowKey, mosaicKey, ocrKey};
     for (size_t i = 0; i < keys.size(); ++i) {
