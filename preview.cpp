@@ -2389,6 +2389,8 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         return 0;
     case WM_DWMNCRENDERINGCHANGED:
         basicFrame = !wParam;
+        // What Windows painted over the title bar and its buttons while the frame was basic (activation, show) stays put.
+        if (wParam) RedrawWindow(window, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
         break;
     case WM_NCACTIVATE:
         // Until DWM confirms it draws the frame again, DefWindowProc paints basic-theme caption buttons over the
