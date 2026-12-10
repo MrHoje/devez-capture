@@ -321,6 +321,7 @@ int editorFontHeight;
 Annotation editBefore;
 HFONT editorFont;
 RECT savedBounds;
+bool savedMaximized;
 std::array<HWND, 3> captionButtons{};  // minimize, maximize, close
 constexpr int captionCount = 3;
 constexpr int minPreviewWidth = 320;
@@ -3031,6 +3032,13 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         // Maximized windows lose the DWM border that covers the 1px shadow frame, so it showed as a white top line.
         const MARGINS shadow{0, 0, wParam == SIZE_MAXIMIZED ? 0 : 1, 0};
         DwmExtendFrameIntoClientArea(window, &shadow);
+        // Skip the hidden WM_SIZE that CreateWindow sends, or it would clear the saved state before the first show.
+        if (IsWindowVisible(window) && (wParam == SIZE_MAXIMIZED || wParam == SIZE_RESTORED) &&
+            savedMaximized != (wParam == SIZE_MAXIMIZED)) {
+            savedMaximized = wParam == SIZE_MAXIMIZED;
+            const DWORD value = savedMaximized;
+            RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, L"PreviewMaximized", REG_DWORD, &value, sizeof(value));
+        }
         LayoutPreview(window);
         return 0;
     }
@@ -3217,6 +3225,9 @@ bool RegisterPreview(HINSTANCE instance) {
                      nullptr, &savedBounds, &bytes) != ERROR_SUCCESS || bytes != sizeof(savedBounds)) savedBounds = {};
     DWORD value{};
     bytes = sizeof(value);
+    savedMaximized = RegGetValueW(HKEY_CURRENT_USER, settingsKey, L"PreviewMaximized", RRF_RT_REG_DWORD,
+                                  nullptr, &value, &bytes) == ERROR_SUCCESS && value != 0;
+    bytes = sizeof(value);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, strokeKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
         value >= 1 && value <= 40) stroke = static_cast<int>(value);
     bytes = sizeof(value);
@@ -3313,7 +3324,7 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
     }
     CloakPreview(TRUE);
     SetPreviewCaptureExcluded(false);
-    ShowWindow(preview, IsIconic(preview) ? SW_RESTORE : SW_SHOWNOACTIVATE);
+    ShowWindow(preview, savedMaximized ? SW_SHOWMAXIMIZED : IsIconic(preview) ? SW_RESTORE : SW_SHOWNOACTIVATE);
     KeepPreviewReachable(preview);
     // Prepare and paint the complete frame while DWM keeps it off-screen.
     const auto* shrunk = FittedImage(preview);
