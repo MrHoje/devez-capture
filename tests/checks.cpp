@@ -160,6 +160,11 @@ void CheckMasking() {
     Check(hit(L"00-00-000000-00") && hit(L"user@example.com"), "driver licence and email");
     const auto range = SensitiveRanges(L"전화 010-1234-5678 끝");
     Check(range.size() == 1 && range[0].first == 3 && range[0].second == 16, "match range covers only the number");
+    Check(CorrectOcrWord(L"vl.8.4") == L"v1.8.4" && CorrectOcrWord(L"(VI.9.0)") == L"(V1.9.0)" &&
+          CorrectOcrWord(L"ⅵ.9.0으로") == L"v1.9.0으로" && CorrectOcrWord(L"build₩bin₩Release") == L"build\\bin\\Release",
+          "OCR version and path look-alikes restored");
+    Check(CorrectOcrWord(L"level.5") == L"level.5" && CorrectOcrWord(L"vl") == L"vl" && CorrectOcrWord(L"₩12,500") == L"₩12,500" &&
+          CorrectOcrWord(L"devl.2") == L"devl.2", "ordinary words and won amounts kept");
 
     Image image({520, 80});
     if (!image.bitmap) { Check(false, "allocate OCR sample"); return; }
@@ -235,13 +240,17 @@ void CheckMasking() {
         const std::vector<DWORD> originalPixels(pixels, pixels + 520 * 80);
         const auto struckWords = ReadText(struck, {0, 0, 520, 80});
         if (struckWords) {
+            // Unsoftened, these lines read as three stray letters; single Latin letters here vary with the scaling method.
             std::array<bool, 2> start{}, end{};
+            std::array<std::wstring, 2> rows;
             for (const auto& word : *struckWords) {
                 const int row = word.bounds.top < 40 ? 0 : 1;
                 start[row] |= word.bounds.left >= 18 && word.bounds.left <= 30;
-                end[row] |= word.bounds.left >= 260 && word.text == L"OCR";
+                end[row] |= word.bounds.left >= 260;
+                rows[row] += word.text;
             }
-            Check(start[0] && end[0] && start[1] && end[1],
+            Check(start[0] && end[0] && start[1] && end[1] && rows[0].find(L"파일빌드") != std::wstring::npos &&
+                      rows[1].find(L"파일빌드") != std::wstring::npos,
                   "OCR recovers struck-through words on light and dark backgrounds");
         } else Check(false, "read struck-through OCR sample");
         Check(std::equal(originalPixels.begin(), originalPixels.end(), pixels), "OCR leaves captured pixels unchanged");

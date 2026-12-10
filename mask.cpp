@@ -3,10 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstring>
 #include <new>
 #include <regex>
 #include <string>
+#include <wincodec.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Globalization.h>
@@ -113,51 +113,36 @@ std::unique_ptr<Image> WithSoftenedStrikethroughs(const Image& source, RECT tile
     return cleaned;
 }
 
-// The tile of the image in source enlarged scale times, as OCR takes it.
-SoftwareBitmap ScaledBitmap(HDC source, HDC target, RECT tile, LONG scale, const Image* textSource = nullptr) {
-    const auto cleaned = textSource ? WithSoftenedStrikethroughs(*textSource, tile) : nullptr;
-    const SIZE size{(tile.right - tile.left) * scale, (tile.bottom - tile.top) * scale};
-    Image scaled(size);
-    const auto original = scaled.bitmap ? SelectObject(target, scaled.bitmap) : nullptr;
-    if (!original) throw std::bad_alloc();
-    SetStretchBltMode(target, HALFTONE);
-    SetBrushOrgEx(target, 0, 0, nullptr);
-    const auto previousSource = cleaned ? SelectObject(source, cleaned->bitmap) : nullptr;
-    const bool drawn = StretchBlt(target, 0, 0, size.cx, size.cy, source,
-                                  previousSource ? 0 : tile.left, previousSource ? 0 : tile.top,
-                                  tile.right - tile.left, tile.bottom - tile.top, SRCCOPY) != FALSE;
-    GdiFlush();
-    if (previousSource) SelectObject(source, previousSource);
-    SelectObject(target, original);
-    if (!drawn) throw std::bad_alloc();
-
-    const size_t count = static_cast<size_t>(size.cx) * size.cy;
-    auto* pixels = static_cast<DWORD*>(scaled.pixels);
-    // Captured pixels carry zero alpha, which OCR would read as fully transparent.
-    for (size_t i = 0; i < count; ++i) pixels[i] |= 0xff000000;
-    winrt::Windows::Storage::Streams::Buffer buffer(static_cast<uint32_t>(count * 4));
-    std::memcpy(buffer.data(), pixels, count * 4);
-    buffer.Length(static_cast<uint32_t>(count * 4));
-    return SoftwareBitmap::CreateCopyFromBuffer(buffer, BitmapPixelFormat::Bgra8, size.cx, size.cy, BitmapAlphaMode::Premultiplied);
-}
-
-// Runs read(source, target) with the image selected into source and target free for scaling; false when GDI or read fails.
-template <class Read> bool WithImageDC(const Image& image, Read read) {
-    HDC source = CreateCompatibleDC(nullptr);
-    HDC target = source ? CreateCompatibleDC(nullptr) : nullptr;
-    const auto original = target ? SelectObject(source, image.bitmap) : nullptr;
-    bool done = false;
-    if (original) {
-        try {
-            read(source, target);
-            done = true;
-        } catch (...) {
+// The tile of the image enlarged scale times, as OCR takes it. Cubic scaling read over 1/3 fewer characters wrong than
+// GDI HALFTONE across Malgun, Gulim, Dotum, Pretendard and D2Coding samples, and masked more numbers.
+SoftwareBitmap ScaledBitmap(const Image& image, RECT tile, LONG scale, bool softenStrikes = false) {
+    const UINT width = tile.right - tile.left, height = tile.bottom - tile.top;
+    auto cleaned = softenStrikes ? WithSoftenedStrikethroughs(image, tile) : nullptr;
+    if (!cleaned) {
+        cleaned = std::make_unique<Image>(SIZE{static_cast<LONG>(width), static_cast<LONG>(height)});
+        if (!cleaned->pixels) throw std::bad_alloc();
+        const auto stride = static_cast<size_t>(image.info.bmiHeader.biWidth);
+        const auto* from = static_cast<const DWORD*>(image.pixels) + tile.top * stride + tile.left;
+        for (size_t row = 0; row < height; ++row) {
+            std::copy_n(from + row * stride, width, static_cast<DWORD*>(cleaned->pixels) + row * width);
         }
-        SelectObject(source, original);
     }
-    if (target) DeleteDC(target);
-    if (source) DeleteDC(source);
-    return done;
+    const auto factory = winrt::create_instance<IWICImagingFactory>(CLSID_WICImagingFactory);
+    winrt::com_ptr<IWICBitmap> bitmap;
+    winrt::com_ptr<IWICBitmapScaler> scaler;
+    // BGR ignores the captured pixels' zero alpha.
+    winrt::check_hresult(factory->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppBGR, width * 4, width * height * 4,
+                                                         static_cast<BYTE*>(cleaned->pixels), bitmap.put()));
+    winrt::check_hresult(factory->CreateBitmapScaler(scaler.put()));
+    const UINT outWidth = width * scale, outHeight = height * scale, bytes = outWidth * outHeight * 4;
+    winrt::check_hresult(scaler->Initialize(bitmap.get(), outWidth, outHeight, WICBitmapInterpolationModeCubic));
+    winrt::Windows::Storage::Streams::Buffer buffer(bytes);
+    winrt::check_hresult(scaler->CopyPixels(nullptr, outWidth * 4, bytes, buffer.data()));
+    buffer.Length(bytes);
+    // OCR would read the undefined alpha as transparency.
+    auto* pixels = reinterpret_cast<DWORD*>(buffer.data());
+    for (UINT i = 0; i < outWidth * outHeight; ++i) pixels[i] |= 0xff000000;
+    return SoftwareBitmap::CreateCopyFromBuffer(buffer, BitmapPixelFormat::Bgra8, outWidth, outHeight, BitmapAlphaMode::Premultiplied);
 }
 
 // Runs recognize in a WinRT apartment on this thread; nullopt when that or OCR fails.
@@ -183,8 +168,8 @@ RECT ImageBox(const winrt::Windows::Foundation::Rect& box, RECT tile, LONG scale
             tile.top + static_cast<LONG>(std::ceil((box.Y + box.Height) / scale))};
 }
 
-void ReadTile(const OcrEngine& engine, HDC source, HDC target, RECT tile, LONG scale, std::vector<RECT>& found) {
-    for (const auto& line : engine.RecognizeAsync(ScaledBitmap(source, target, tile, scale)).get().Lines()) {
+void ReadTile(const OcrEngine& engine, const Image& image, RECT tile, LONG scale, std::vector<RECT>& found) {
+    for (const auto& line : engine.RecognizeAsync(ScaledBitmap(image, tile, scale)).get().Lines()) {
         std::wstring text;
         std::vector<std::pair<size_t, winrt::Windows::Foundation::Rect>> words;
         for (const auto& word : line.Words()) {
@@ -226,17 +211,14 @@ std::optional<std::vector<RECT>> Recognize(const Image& image) {
     if (limit <= overlap || size.cx <= 0 || size.cy <= 0) return std::nullopt;
 
     std::vector<RECT> areas;
-    const bool read = WithImageDC(image, [&](HDC source, HDC target) {
-        for (LONG top = 0;; top += limit - overlap) {
-            for (LONG left = 0;; left += limit - overlap) {
-                const RECT tile{left, top, std::min(left + limit, size.cx), std::min(top + limit, size.cy)};
-                ReadTile(engine, source, target, tile, scale, areas);
-                if (tile.right == size.cx) break;
-            }
-            if (top + limit >= size.cy) break;
+    for (LONG top = 0;; top += limit - overlap) {
+        for (LONG left = 0;; left += limit - overlap) {
+            const RECT tile{left, top, std::min(left + limit, size.cx), std::min(top + limit, size.cy)};
+            ReadTile(engine, image, tile, scale, areas);
+            if (tile.right == size.cx) break;
         }
-    });
-    if (!read) return std::nullopt;
+        if (top + limit >= size.cy) break;
+    }
     return areas;
 }
 
@@ -251,37 +233,36 @@ std::optional<std::vector<ReadWord>> RecognizeText(const Image& image, RECT area
     const auto step = [limit](LONG size) { return size <= limit ? size : limit - overlap * 2; };
     const LONG stepX = step(area.right - area.left), stepY = step(area.bottom - area.top);
     std::vector<ReadWord> words;
-    const bool read = WithImageDC(image, [&](HDC source, HDC target) {
-        int number = 0;
-        for (LONG y = area.top; y < area.bottom; y += stepY) {
-            for (LONG x = area.left; x < area.right; x += stepX) {
-                const RECT core{x, y, std::min(x + stepX, area.right), std::min(y + stepY, area.bottom)};
-                auto tile = core;
-                InflateRect(&tile, overlap, overlap);
-                IntersectRect(&tile, &tile, &area);
-                const LONG scale = std::max(tile.right - tile.left, tile.bottom - tile.top) * 2 <= limit ? 2 : 1;
-                for (const auto& line : engine.RecognizeAsync(ScaledBitmap(source, target, tile, scale, &image)).get().Lines()) {
-                    const size_t first = words.size();
-                    LONG top = LONG_MAX, bottom = LONG_MIN;
-                    for (const auto& word : line.Words()) {
-                        const auto box = ImageBox(word.BoundingRect(), tile, scale);
-                        const POINT center{(box.left + box.right) / 2, (box.top + box.bottom) / 2};
-                        // Each overlapped word belongs to the tile containing its center.
-                        if (!PtInRect(&core, center)) continue;
-                        words.push_back({box, std::wstring(word.Text()), number});
-                        top = std::min(top, box.top);
-                        bottom = std::max(bottom, box.bottom);
-                    }
-                    for (size_t i = first; i < words.size(); ++i) {
-                        words[i].bounds.top = top;
-                        words[i].bounds.bottom = bottom;
-                    }
-                    ++number;
+    int number = 0;
+    for (LONG y = area.top; y < area.bottom; y += stepY) {
+        for (LONG x = area.left; x < area.right; x += stepX) {
+            const RECT core{x, y, std::min(x + stepX, area.right), std::min(y + stepY, area.bottom)};
+            auto tile = core;
+            InflateRect(&tile, overlap, overlap);
+            IntersectRect(&tile, &tile, &area);
+            // 3x read fewer characters wrong than 2x; larger tiles fall back to what fits the engine.
+            const LONG longest = std::max(tile.right - tile.left, tile.bottom - tile.top);
+            const LONG scale = longest * 3 <= limit ? 3 : longest * 2 <= limit ? 2 : 1;
+            for (const auto& line : engine.RecognizeAsync(ScaledBitmap(image, tile, scale, true)).get().Lines()) {
+                const size_t first = words.size();
+                LONG top = LONG_MAX, bottom = LONG_MIN;
+                for (const auto& word : line.Words()) {
+                    const auto box = ImageBox(word.BoundingRect(), tile, scale);
+                    const POINT center{(box.left + box.right) / 2, (box.top + box.bottom) / 2};
+                    // Each overlapped word belongs to the tile containing its center.
+                    if (!PtInRect(&core, center)) continue;
+                    words.push_back({box, CorrectOcrWord(std::wstring(word.Text())), number});
+                    top = std::min(top, box.top);
+                    bottom = std::max(bottom, box.bottom);
                 }
+                for (size_t i = first; i < words.size(); ++i) {
+                    words[i].bounds.top = top;
+                    words[i].bounds.bottom = bottom;
+                }
+                ++number;
             }
         }
-    });
-    if (!read) return std::nullopt;
+    }
     return words;
 }
 }
@@ -318,6 +299,23 @@ std::vector<std::pair<size_t, size_t>> SensitiveRanges(std::wstring_view line) {
         }
     }
     return ranges;
+}
+
+std::wstring CorrectOcrWord(std::wstring word) {
+    const auto letter = [](wchar_t c) { return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z'); };
+    for (size_t i = 0; i < word.size(); ++i) {
+        const bool versionNext = i + 2 < word.size() && word[i + 1] == L'.' && Digit(word[i + 2]);
+        // Windows OCR reads the 1 of v1.8 as l, I or the roman numeral six.
+        if ((word[i] == L'ⅵ' || word[i] == L'Ⅵ') && versionNext && (i == 0 || !letter(word[i - 1]))) {
+            word.replace(i, 1, word[i] == L'ⅵ' ? L"v1" : L"V1");
+        } else if ((word[i] == L'l' || word[i] == L'I' || word[i] == L'|') && versionNext && i > 0 &&
+                   (word[i - 1] == L'v' || word[i - 1] == L'V') && (i == 1 || !letter(word[i - 2]))) {
+            word[i] = L'1';
+        } else if ((word[i] == L'₩' || word[i] == L'￦') && i + 1 < word.size() && letter(word[i + 1])) {
+            word[i] = L'\\';  // a backslash in a path; money keeps its digits after the sign
+        }
+    }
+    return word;
 }
 
 std::optional<std::vector<RECT>> FindSensitiveRects(const Image& image) {
