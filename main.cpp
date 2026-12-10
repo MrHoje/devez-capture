@@ -632,12 +632,13 @@ void FinishRecording() {
 
 INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
     if (message == WM_INITDIALOG) {
-        std::wstring textKey = L"Alt", plainKey = L"Ctrl", arrowKey = L"Shift", mosaicKey = L"M", ocrKey = L"T";
+        std::wstring textKey = L"Alt", plainKey = L"Ctrl", arrowKey = L"Shift", mosaicKey = L"M", lineKey = L"L", ocrKey = L"T";
         for (const auto& [key, name] : textKeys) {
             if (key == TextKey()) textKey = name;
             if (key == PlainBoxKey()) plainKey = name;
             if (key == ArrowKey()) arrowKey = name;
             if (key == MosaicKey()) mosaicKey = name;
+            if (key == LineKey()) lineKey = name;
             if (key == OcrKey()) ocrKey = name;
         }
         std::wstring help = L"★★ 클립보드는 항상 최신 결과로 바로 바뀝니다 ★★\r\n"
@@ -661,6 +662,7 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
                 L"  • " + textKey + L" + 왼쪽 클릭: 번호 스탬프\r\n"
                 L"  • " + plainKey + L" + 왼쪽 드래그: 번호 없는 사각형\r\n"
                 L"  • " + arrowKey + L" + 왼쪽 드래그: 화살표\r\n"
+                L"  • " + lineKey + L" + 왼쪽 드래그: 밑줄 (화살촉 없는 줄)\r\n"
                 L"  • " + mosaicKey + L" + 왼쪽 드래그: 모자이크\r\n"
                 L"  • " + ocrKey + L": 현재 캡처 전체의 글자를 읽고 원본 글자 위치를 표시\r\n"
                 L"     그 위를 드래그해 고르고 Ctrl+C로 복사(고르지 않으면 전부), Ctrl+A 전부 선택, 글자 추출 키를 다시 누르거나 Esc로 닫기\r\n"
@@ -673,6 +675,7 @@ INT_PTR CALLBACK HelpProc(HWND dialog, UINT message, WPARAM wParam, LPARAM) {
                 L"\r\n■ 보기·저장\r\n"
                 L"  • Ctrl+휠: 확대·축소    확대 중 휠 버튼 끌기: 이동\r\n"
                 L"  • Ctrl+C: 이미지 복사 (Win+V 기록에 남음)    Ctrl+S: PNG 저장\r\n"
+                L"  • Ctrl+V: Ctrl+C로 복사한 캡처나 다른 프로그램에서 복사한 이미지를 지금 보는 캡처 위에 붙이기 (끌어서 이동, 핸들로 크기, Delete로 삭제)\r\n"
                 L"  • 탭 오른쪽 클릭: 저장·복사·닫기\r\n"
                 L"\r\n■ 개인정보 자동 가림\r\n"
                 L"  • 주민·외국인등록번호, 전화번호, 이메일, 카드·여권·운전면허번호를 검게 가립니다.\r\n"
@@ -738,6 +741,7 @@ constexpr SettingRow settingRows[] = {
     {1, L'\xE70F', L"번호 빼기 키", L"누른 채 드래그하면 번호 없는 사각형", IDC_PLAIN_BOX_KEY, 120, 260},
     {1, L'\xE70F', L"화살표 키", L"누른 채 드래그하면 화살표", IDC_ARROW_KEY, 120, 260},
     {1, L'\xE70F', L"모자이크 키", L"누른 채 드래그하면 모자이크", IDC_MOSAIC_KEY, 120, 260},
+    {1, L'\xE70F', L"밑줄 키", L"누른 채 드래그하면 화살촉 없는 줄", IDC_LINE_KEY, 120, 260},
     {1, L'\xE70F', L"글자 추출 키", L"한 번 누르면 현재 캡처 전체에서 글자를 추출", IDC_OCR_KEY, 120, 260},
     {2, L'\xE714', L"녹화 후", L"멈춘 녹화를 넘기는 방법", IDC_SET_RECORD, 150, 160},
     {3, L'\xE740', L"전체 화면", L"화면 전체를 캡처합니다.", IDC_HOTKEY_FIRST, 190, 32},
@@ -755,6 +759,7 @@ constexpr ModifierField modifierFields[] = {{IDC_STAMP_KEY, TextKey, SetTextKey}
                                             {IDC_PLAIN_BOX_KEY, PlainBoxKey, SetPlainBoxKey},
                                             {IDC_ARROW_KEY, ArrowKey, SetArrowKey},
                                             {IDC_MOSAIC_KEY, MosaicKey, SetMosaicKey},
+                                            {IDC_LINE_KEY, LineKey, SetLineKey},
                                             {IDC_OCR_KEY, OcrKey, SetOcrKey}};
 int settingsPage;  // reopens on the page last shown
 std::vector<std::pair<RECT, wchar_t>> settingCards;  // the shown page's cards and their icons
@@ -763,7 +768,7 @@ bool hotkeyError;
 HWND hotField;  // the combo box or hotkey field under the pointer
 
 bool IsSwitch(int id) { return id == IDC_SET_AUTOSTART || id == IDC_SET_AUTOSAVE || id == IDC_SET_MASK; }
-bool IsCombo(int id) { return id == IDC_SET_RECORD || id == IDC_MOSAIC_KEY || id == IDC_OCR_KEY || (id >= IDC_STAMP_KEY && id <= IDC_ARROW_KEY); }
+bool IsCombo(int id) { return id == IDC_SET_RECORD || id == IDC_MOSAIC_KEY || id == IDC_LINE_KEY || id == IDC_OCR_KEY || (id >= IDC_STAMP_KEY && id <= IDC_ARROW_KEY); }
 bool IsHotkeyField(int id) { return id >= IDC_HOTKEY_FIRST && id < IDC_HOTKEY_FIRST + captureHotkeyCount; }
 constexpr int secondHotkey = captureHotkeyCount / 2;  // a row's second hotkey field is its control + this
 constexpr int hotkeyIconWidth = 30;  // the X or pencil at a hotkey field's right edge, at 96 DPI
@@ -1147,7 +1152,7 @@ INT_PTR CALLBACK SettingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
         GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor);
         SetWindowPos(dialog, nullptr, monitor.rcWork.left, monitor.rcWork.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         const UINT dpi = GetDpiForWindow(dialog);
-        RECT frame{0, 0, geometry::UiPixels(780, dpi), geometry::UiPixels(632, dpi)};  // fits the 주석 page's seven cards
+        RECT frame{0, 0, geometry::UiPixels(780, dpi), geometry::UiPixels(704, dpi)};  // fits the 주석 page's eight cards
         AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(dialog, GWL_STYLE)), FALSE,
                                  static_cast<DWORD>(GetWindowLongPtrW(dialog, GWL_EXSTYLE)), dpi);
         const int width = frame.right - frame.left, height = frame.bottom - frame.top;

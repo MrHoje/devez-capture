@@ -325,16 +325,19 @@ void DrawArrow(HDC dc, POINT tail, POINT tip, int width, int head, COLORREF colo
         graphics.SetSmoothingMode(SmoothingModeAntiAlias);
         graphics.TranslateTransform(float(origin.x), float(origin.y));
         const Color ink(255, GetRValue(color), GetGValue(color), GetBValue(color));
-        const float h = std::min(float(head), length), ux = dx / length, uy = dy / length;
+        const float h = std::clamp(float(head), 0.f, length), ux = dx / length, uy = dy / length;
         const PointF base(tip.x - ux * h, tip.y - uy * h);
         // The shaft stops inside the head so its square end never pokes past the sides.
         Pen shaft(ink, float(width));
         shaft.SetStartCap(LineCapRound);
+        if (head <= 0) shaft.SetEndCap(LineCapRound);  // a plain line, with no head
         graphics.DrawLine(&shaft, PointF(float(tail.x), float(tail.y)), PointF(base.X + ux * h / 2, base.Y + uy * h / 2));
-        const PointF wings[] = {PointF(float(tip.x), float(tip.y)), PointF(base.X - uy * h * 0.45f, base.Y + ux * h * 0.45f),
-                                PointF(base.X + uy * h * 0.45f, base.Y - ux * h * 0.45f)};
-        const SolidBrush fill(ink);
-        graphics.FillPolygon(&fill, wings, 3);
+        if (head > 0) {
+            const PointF wings[] = {PointF(float(tip.x), float(tip.y)), PointF(base.X - uy * h * 0.45f, base.Y + ux * h * 0.45f),
+                                    PointF(base.X + uy * h * 0.45f, base.Y - ux * h * 0.45f)};
+            const SolidBrush fill(ink);
+            graphics.FillPolygon(&fill, wings, 3);
+        }
     }
     SetViewportOrgEx(dc, origin.x, origin.y, nullptr);
 }

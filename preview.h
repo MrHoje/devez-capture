@@ -47,6 +47,9 @@ void SetArrowKey(UINT key);
 // Virtual key held while dragging to pixelate the area.
 UINT MosaicKey();
 void SetMosaicKey(UINT key);
+// Virtual key held while dragging to draw a line with no head, for underlining.
+UINT LineKey();
+void SetLineKey(UINT key);
 // A standalone key that toggles text extraction for the current capture.
 inline constexpr bool IsOcrKey(UINT key) {
     return key == VK_SPACE || (key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9');

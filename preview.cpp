@@ -54,6 +54,7 @@ constexpr wchar_t textModifierKey[] = L"StampKey";
 constexpr wchar_t plainBoxKey[] = L"PlainBoxKey";
 constexpr wchar_t arrowKey[] = L"ArrowKey";
 constexpr wchar_t mosaicKey[] = L"MosaicKey";
+constexpr wchar_t lineKey[] = L"LineKey";
 constexpr wchar_t ocrKey[] = L"OcrKey";
 constexpr wchar_t ocrBackdropKey[] = L"OcrBackdropPercent";
 constexpr COLORREF emptyArea = RGB(232, 232, 232);  // gray only: the image shadow is mixed from its red channel
@@ -71,7 +72,7 @@ constexpr UINT previewPresented = WM_APP + 6;
 constexpr UINT ocrFound = WM_APP + 7;
 constexpr UINT sizeEntered = WM_APP + 8;  // wParam: TRUE applies the typed size, FALSE drops it
 
-enum class Tool { None, Box, Text, Stamp, Mask, Arrow, Mosaic };
+enum class Tool { None, Box, Text, Stamp, Mask, Arrow, Mosaic, Picture };
 
 struct OcrResult {
     unsigned request;
@@ -117,6 +118,8 @@ struct Annotation {
     int size{};
     std::wstring text;
     bool filled{};  // Box only: painted solid in the note color
+    bool plain{};  // Arrow only: a line with no head
+    std::shared_ptr<const Image> picture;  // Picture only: the pasted image, stretched over bounds
 };
 // An arrow keeps its tail in bounds' left/top and its tip in right/bottom, so its bounds may be inverted.
 
@@ -216,6 +219,9 @@ std::vector<UndoEntry> history;
 Annotation draft;
 int selected = -1;
 std::optional<Annotation> copiedNote;  // note held by Ctrl+C/X for Ctrl+V
+// Capture held by Ctrl+C for Ctrl+V to combine, since auto copies keep replacing the clipboard.
+std::shared_ptr<const Image> copiedImage;
+DWORD copySequence;  // clipboard sequence at the last Ctrl+C here; a newer image there came from another app
 int stroke = 2;
 int fontSize = 24;
 int stampSize = 40;
@@ -266,12 +272,13 @@ UINT textModifier = VK_MENU;
 UINT plainBoxModifier = VK_CONTROL;
 UINT arrowModifier = VK_SHIFT;
 UINT mosaicModifier = 'M';
+UINT lineModifier = 'L';
 UINT ocrModifier = 'T';
-// Stamp, plain box, arrow, mosaic and text reading, in the order the registry values are read.
-constexpr std::array<UINT, 5> defaultToolKeys{VK_MENU, VK_CONTROL, VK_SHIFT, 'M', 'T'};
+// Stamp, plain box, arrow, mosaic, line and text reading, in the order the registry values are read.
+constexpr std::array<UINT, 6> defaultToolKeys{VK_MENU, VK_CONTROL, VK_SHIFT, 'M', 'L', 'T'};
 
 // Held tools keep their existing keys. The last key starts OCR on its own.
-constexpr std::array<UINT, 5> DistinctToolKeys(std::array<UINT, 5> keys) {
+constexpr std::array<UINT, 6> DistinctToolKeys(std::array<UINT, 6> keys) {
     for (size_t i = 1; i + 1 < keys.size(); ++i) {
         const auto used = [&keys, i](UINT key) {
             for (size_t j = 0; j < i; ++j) if (keys[j] == key) return true;
@@ -300,11 +307,12 @@ constexpr std::array<UINT, 5> DistinctToolKeys(std::array<UINT, 5> keys) {
     return keys;
 }
 
-static_assert(DistinctToolKeys({VK_CONTROL, VK_CONTROL, VK_SHIFT, 'M', 'T'})[1] == VK_MENU &&
-              DistinctToolKeys({VK_MENU, VK_CONTROL, 'M', 'M', 'T'})[3] == VK_SHIFT &&
-              DistinctToolKeys({'Q', VK_CONTROL, VK_SHIFT, 'Q', 'T'})[3] == VK_MENU &&
-              DistinctToolKeys({VK_MENU, VK_CONTROL, VK_SHIFT, 'M', 'M'})[4] == 'T' &&
-              DistinctToolKeys({VK_SPACE, VK_CONTROL, VK_SHIFT, 'T', VK_MENU})[4] == 'A');
+static_assert(DistinctToolKeys({VK_CONTROL, VK_CONTROL, VK_SHIFT, 'M', 'L', 'T'})[1] == VK_MENU &&
+              DistinctToolKeys({VK_MENU, VK_CONTROL, 'M', 'M', 'L', 'T'})[3] == VK_SHIFT &&
+              DistinctToolKeys({'Q', VK_CONTROL, VK_SHIFT, 'Q', 'L', 'T'})[3] == VK_MENU &&
+              DistinctToolKeys({VK_MENU, VK_CONTROL, VK_SHIFT, 'M', 'M', 'T'})[4] == 'L' &&
+              DistinctToolKeys({VK_MENU, VK_CONTROL, VK_SHIFT, 'M', 'L', 'L'})[5] == 'T' &&
+              DistinctToolKeys({VK_SPACE, VK_CONTROL, VK_SHIFT, 'T', 'L', VK_MENU})[5] == 'A');
 int wheel = 0;
 int wheelNote = -1;
 size_t wheelHistory;
@@ -661,6 +669,7 @@ void PaintStatusBar(HDC dc, HWND window, RECT dirty) {
     std::vector<LegendItem> legend{{L"번호 없는 사각형", plainBoxModifier, name(plainBoxModifier)},
                                    {L"스탬프", textModifier, name(textModifier)},
                                    {L"화살표", arrowModifier, name(arrowModifier)},
+                                   {L"밑줄", lineModifier, name(lineModifier)},
                                    {L"모자이크", mosaicModifier, name(mosaicModifier)},
                                    {ocrPhase == OcrPhase::Off ? L"글자 추출" : L"추출 종료", ocrModifier, name(ocrModifier)}};
     // A selected stamp or numbered box takes Up/Down as its number, so the legend says so while it is selected.
@@ -871,10 +880,18 @@ void DrawAnnotation(HDC dc, const Annotation& note, RECT canvas, SIZE source) {
     const auto box = ToCanvas(note.bounds, canvas, source);
     if (note.tool == Tool::Arrow) {
         DrawArrow(dc, {box.left, box.top}, {box.right, box.bottom}, Scaled(note.size, canvas, source),
-                  Scaled(ArrowHead(note.size), canvas, source), noteColor);
+                  note.plain ? 0 : Scaled(ArrowHead(note.size), canvas, source), noteColor);
         return;
     }
     if (IsRectEmpty(&box)) return;
+    if (note.tool == Tool::Picture) {
+        const auto size = ImageSize(*note.picture);
+        const int mode = SetStretchBltMode(dc, HALFTONE);
+        StretchDIBits(dc, box.left, box.top, box.right - box.left, box.bottom - box.top, 0, 0, size.cx, size.cy,
+                      note.picture->pixels, &note.picture->info, DIB_RGB_COLORS, SRCCOPY);
+        SetStretchBltMode(dc, mode);
+        return;
+    }
     if (note.tool == Tool::Mask) {
         // A solid fill, unlike a mosaic, leaves no pixels to reconstruct digits from.
         FillRect(dc, &box, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
@@ -1014,7 +1031,31 @@ bool CopyImage(HWND owner, bool keepHistory = true) {
 }
 
 void CopyPreview(HWND window) {
-    SetTitle(window, CopyImage(window) ? L"복사됨" : L"복사 실패");
+    const bool copied = CopyImage(window);
+    SetTitle(window, copied ? L"복사됨" : L"복사 실패");
+    if (!copied) return;
+    copiedImage = ComposePreview();
+    copiedNote.reset();
+    copySequence = GetClipboardSequenceNumber();
+}
+
+// An image another app put on the clipboard after the last Ctrl+C here; this app's own copies never count.
+std::unique_ptr<Image> ForeignClipboardImage(HWND window) {
+    DWORD process = 0;
+    if (const HWND owner = GetClipboardOwner()) GetWindowThreadProcessId(owner, &process);
+    if (process == GetCurrentProcessId() || GetClipboardSequenceNumber() == copySequence ||
+        !IsClipboardFormatAvailable(CF_BITMAP) || !OpenClipboard(window)) return nullptr;
+    std::unique_ptr<Image> image;
+    BITMAP shape{};
+    if (const auto bitmap = static_cast<HBITMAP>(GetClipboardData(CF_BITMAP)); bitmap && GetObjectW(bitmap, sizeof(shape), &shape)) {
+        image = std::make_unique<Image>(SIZE{shape.bmWidth, shape.bmHeight});
+        auto info = image->info;  // GetDIBits writes back into it
+        const HDC screen = GetDC(nullptr);
+        if (!image->pixels || GetDIBits(screen, bitmap, 0, shape.bmHeight, image->pixels, &info, DIB_RGB_COLORS) != shape.bmHeight) image.reset();
+        ReleaseDC(nullptr, screen);
+    }
+    CloseClipboard();
+    return image;
 }
 
 // Debounced so a burst of edits copies once; skipped while masking, which copies when it ends.
@@ -1291,7 +1332,7 @@ void RepaintEditor(HWND window) {
 void RefreshHeldKey(UINT message, WPARAM key, LPARAM flags) {
     const bool down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN;
     if (!preview || (!down && message != WM_KEYUP && message != WM_SYSKEYUP) || (down && (flags & 0x40000000))) return;
-    if (key != textModifier && key != plainBoxModifier && key != arrowModifier && key != mosaicModifier && key != ocrModifier) return;
+    if (key != textModifier && key != plainBoxModifier && key != arrowModifier && key != mosaicModifier && key != lineModifier && key != ocrModifier) return;
     const auto status = StatusRect(preview);
     InvalidateRect(preview, &status, FALSE);
 }
@@ -2025,7 +2066,7 @@ void DrawDraft(HDC dc, HWND window) {
     if (draft.tool == Tool::Box) DrawBox(dc, draft.bounds, Scaled(draft.size, canvas, source));
     if (draft.tool == Tool::Arrow) {
         DrawArrow(dc, {draft.bounds.left, draft.bounds.top}, {draft.bounds.right, draft.bounds.bottom},
-                  Scaled(draft.size, canvas, source), Scaled(ArrowHead(draft.size), canvas, source), noteColor);
+                  Scaled(draft.size, canvas, source), draft.plain ? 0 : Scaled(ArrowHead(draft.size), canvas, source), noteColor);
     }
     if (draft.tool == Tool::Text || draft.tool == Tool::Mosaic) DrawTextFrame(dc, draft.bounds);
 }
@@ -2157,8 +2198,8 @@ void RotateShown(HWND window, bool clockwise) {
     const auto size = ImageSize(*latest);
     auto before = annotations;
     for (auto& note : annotations) {
-        if (note.tool == Tool::Text) {
-            // Text keeps its box and still reads level; only its middle moves.
+        if (note.tool == Tool::Text || note.tool == Tool::Picture) {
+            // Text and pictures keep their box and still read level; only the middle moves.
             const LONG width = note.bounds.right - note.bounds.left, height = note.bounds.bottom - note.bounds.top;
             const auto middle = RotatedPoint({note.bounds.left + width / 2, note.bounds.top + height / 2}, size, clockwise);
             note.bounds = {middle.x - width / 2, middle.y - height / 2, middle.x - width / 2 + width, middle.y - height / 2 + height};
@@ -2321,6 +2362,21 @@ void CombineTabs(HWND window, int left, int right) {
     if (tabs.size() > maxTabs) tabs.erase(tabs.begin());
     activeTab = hotTab = -1;  // already stashed
     SwitchTab(window, static_cast<int>(tabs.size()) - 1);
+}
+
+// Lays `picture` over the middle of the capture, shrunk to fit, as a note to move, resize or delete like the rest.
+void PastePicture(std::shared_ptr<const Image> picture) {
+    FinishEditor(true);
+    const auto source = ImageSize(*latest), size = ImageSize(*picture);
+    const double scale = std::min({1.0, double(source.cx) / size.cx, double(source.cy) / size.cy});
+    const LONG width = std::max(1L, std::lround(size.cx * scale)), height = std::max(1L, std::lround(size.cy * scale));
+    const LONG left = (source.cx - width) / 2, top = (source.cy - height) / 2;
+    Annotation note{{left, top, left + width, top + height}, Tool::Picture};
+    note.picture = std::move(picture);
+    annotations.push_back(std::move(note));
+    history.push_back({Change::Add, static_cast<int>(annotations.size()) - 1, {}});
+    Select(static_cast<int>(annotations.size()) - 1);
+    ScheduleAutoCopy();
 }
 
 void ShowTabMenu(HWND window, POINT point, int tab) {
@@ -2551,12 +2607,13 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             InvalidateRect(window, nullptr, FALSE);
             return 0;
         }
-        if (GetKeyState(static_cast<int>(arrowModifier)) < 0) {
-            // Arrow key + drag draws an arrow from the press to the release, even over other notes.
+        if (GetKeyState(static_cast<int>(arrowModifier)) < 0 || GetKeyState(static_cast<int>(lineModifier)) < 0) {
+            // Arrow or line key + drag draws an arrow, or a line with no head, from the press to the release, even over other notes.
             Select(-1);
             if (!PtInRect(&canvas, point)) return 0;
             dragStart = point;
             draft = {{point.x, point.y, point.x, point.y}, Tool::Arrow, std::max(1, ScreenSize(stroke, ScreenShortSide())), {}};
+            draft.plain = GetKeyState(static_cast<int>(arrowModifier)) >= 0;
             paintDraft = true;  // painted in the window; the layered drag guide only draws rectangles
             wheel = 0;
             SetCapture(window);
@@ -2671,7 +2728,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         if (reinterpret_cast<HWND>(wParam) == window && LOWORD(lParam) == HTCLIENT &&
             GetKeyState(static_cast<int>(textModifier)) >= 0 && GetKeyState(static_cast<int>(arrowModifier)) >= 0 &&
-            GetKeyState(static_cast<int>(mosaicModifier)) >= 0) {
+            GetKeyState(static_cast<int>(mosaicModifier)) >= 0 && GetKeyState(static_cast<int>(lineModifier)) >= 0) {
             POINT point{};
             GetCursorPos(&point);
             ScreenToClient(window, &point);
@@ -2839,7 +2896,7 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         if (ocrPhase != OcrPhase::Off) return 0;
         auto* note = draft.tool != Tool::None ? &draft : (selected >= 0 ? &annotations[selected] : nullptr);
-        if (!note || note->tool == Tool::Mask || note->tool == Tool::Mosaic) return 0;
+        if (!note || note->tool == Tool::Mask || note->tool == Tool::Mosaic || note->tool == Tool::Picture) return 0;
         wheel += GET_WHEEL_DELTA_WPARAM(wParam);
         const int steps = wheel / WHEEL_DELTA;
         wheel %= WHEEL_DELTA;
@@ -2953,8 +3010,19 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         }
         if ((wParam == 'C' || wParam == 'X') && selected >= 0 && adjustment.index < 0) {
             copiedNote = annotations[selected];
+            copiedImage.reset();
+            copySequence = GetClipboardSequenceNumber();
             if (wParam == 'X') DeleteNote(selected);
             return 0;
+        }
+        // Ctrl+V lays an image copied in another app, or else the capture copied here, over the shown one; a held key pastes once.
+        if (wParam == 'V' && latest && adjustment.index < 0 && !(lParam & 0x40000000)) {
+            std::shared_ptr<const Image> picture = ForeignClipboardImage(window);
+            if (!picture && !copiedNote) picture = copiedImage;
+            if (picture) {
+                PastePicture(std::move(picture));
+                return 0;
+            }
         }
         if (wParam == 'V' && copiedNote && latest && adjustment.index < 0) {
             // Each paste lands a step down-right of the last so copies do not stack invisibly.
@@ -3198,10 +3266,19 @@ void SetMosaicKey(UINT key) {
     if (preview) InvalidateRect(preview, nullptr, FALSE);
 }
 
+UINT LineKey() { return lineModifier; }
+
+void SetLineKey(UINT key) {
+    lineModifier = key;
+    const DWORD value = key;
+    RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, lineKey, REG_DWORD, &value, sizeof(value));
+    if (preview) InvalidateRect(preview, nullptr, FALSE);
+}
+
 UINT OcrKey() { return ocrModifier; }
 
 void SetOcrKey(UINT key) {
-    ocrModifier = IsOcrKey(key) ? key : DistinctToolKeys({textModifier, plainBoxModifier, arrowModifier, mosaicModifier, key}).back();
+    ocrModifier = IsOcrKey(key) ? key : DistinctToolKeys({textModifier, plainBoxModifier, arrowModifier, mosaicModifier, lineModifier, key}).back();
     const DWORD value = ocrModifier;
     RegSetKeyValueW(HKEY_CURRENT_USER, settingsKey, ocrKey, REG_DWORD, &value, sizeof(value));
     if (preview) InvalidateRect(preview, nullptr, FALSE);
@@ -3245,7 +3322,7 @@ bool RegisterPreview(HINSTANCE instance) {
                                       nullptr, &value, &bytes) == ERROR_SUCCESS && value <= 100
         ? static_cast<int>(value) : defaultOcrBackdropPercent;
     auto keys = defaultToolKeys;
-    const std::array keyNames{textModifierKey, plainBoxKey, arrowKey, mosaicKey, ocrKey};
+    const std::array keyNames{textModifierKey, plainBoxKey, arrowKey, mosaicKey, lineKey, ocrKey};
     for (size_t i = 0; i < keys.size(); ++i) {
         bytes = sizeof(value);
         if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, keyNames[i], RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
@@ -3256,7 +3333,8 @@ bool RegisterPreview(HINSTANCE instance) {
     plainBoxModifier = keys[1];
     arrowModifier = keys[2];
     mosaicModifier = keys[3];
-    ocrModifier = keys[4];
+    lineModifier = keys[4];
+    ocrModifier = keys[5];
     bytes = sizeof(value);
     if (RegGetValueW(HKEY_CURRENT_USER, settingsKey, colorKey, RRF_RT_REG_DWORD, nullptr, &value, &bytes) == ERROR_SUCCESS &&
         value <= 0xffffff) noteColor = value;
