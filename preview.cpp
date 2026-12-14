@@ -14,6 +14,7 @@
 #include <commdlg.h>
 #include <cstring>
 #include <dwmapi.h>
+#include <imm.h>
 #include <string>
 #include <thread>
 #include <utility>
@@ -3378,6 +3379,8 @@ bool PresentPreview(std::unique_ptr<Image> image, POINT anchor, HINSTANCE instan
                                   bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
                                   nullptr, nullptr, instance, nullptr);
         if (!preview) return false;
+        // A Korean IME turns letter keys into VK_PROCESSKEY, so M/L/T never reach the window. Note editors keep the default IME.
+        ImmAssociateContextEx(preview, nullptr, 0);
     }
     StashActive(preview);
     tabs.emplace_back();

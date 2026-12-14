@@ -6,7 +6,7 @@ target_compile_features(DevezCapture PRIVATE cxx_std_20)
 target_compile_definitions(DevezCapture PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_compile_options(DevezCapture PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/W4;/utf-8>)
 set_property(TARGET DevezCapture PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-target_link_libraries(DevezCapture PRIVATE user32 gdi32 shell32 dwmapi d3d11 windowsapp delayimp advapi32 comctl32 comdlg32 gdiplus ole32 winhttp bcrypt mfplat mfreadwrite mfuuid windowscodecs)
+target_link_libraries(DevezCapture PRIVATE user32 imm32 gdi32 shell32 dwmapi d3d11 windowsapp delayimp advapi32 comctl32 comdlg32 gdiplus ole32 winhttp bcrypt mfplat mfreadwrite mfuuid windowscodecs)
 # Media Foundation is delay-loaded: Windows N editions lack it and must still start.
 target_link_options(DevezCapture PRIVATE /DELAYLOAD:d3d11.dll /DELAYLOAD:gdiplus.dll /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll)
 
