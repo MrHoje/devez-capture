@@ -67,6 +67,7 @@ constexpr wchar_t colorKey[] = L"BorderColor";
 COLORREF noteColor = red;
 constexpr UINT_PTR caretTimer = 1001;
 constexpr UINT_PTR autoCopyTimer = 1002;
+constexpr UINT_PTR copyToastTimer = 1003;
 constexpr UINT editorReflow = WM_APP + 4;
 constexpr UINT maskFound = WM_APP + 5;
 constexpr UINT previewPresented = WM_APP + 6;
@@ -1031,9 +1032,70 @@ bool CopyImage(HWND owner, bool keepHistory = true) {
     return copied;
 }
 
+// Copy notice after the devezLite image viewer: a pill centered over the image that holds, then fades.
+constexpr ULONGLONG copyToastHold = 1400, copyToastFade = 400;
+std::wstring copyToastText;
+ULONGLONG copyToastShown;
+
+int CopyToastAlpha() {
+    return copyToastText.empty() ? 0 : geometry::FadeAlpha(GetTickCount64() - copyToastShown, copyToastHold, copyToastFade);
+}
+
+RECT CopyToastRect(HWND window) {
+    RECT text{};
+    if (HDC dc = GetDC(window)) {
+        if (HFONT font = AppFont(UiScale(window, 13), CLEARTYPE_QUALITY)) {
+            const auto original = SelectObject(dc, font);
+            DrawTextW(dc, copyToastText.c_str(), -1, &text, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+            SelectObject(dc, original);
+            DeleteObject(font);
+        }
+        ReleaseDC(window, dc);
+    }
+    const auto view = Viewport(window);
+    const LONG width = text.right + UiScale(window, 32), height = text.bottom + UiScale(window, 18);
+    const LONG left = (view.left + view.right - width) / 2, top = (view.top + view.bottom - height) / 2;
+    return {left, top, left + width, top + height};
+}
+
+void ShowCopyToast(HWND window, std::wstring_view text) {
+    // The old pill goes too, or a shorter message would leave the longer one's ends behind.
+    auto bounds = CopyToastRect(window);
+    InvalidateRect(window, &bounds, FALSE);
+    copyToastText = text;
+    copyToastShown = GetTickCount64();
+    bounds = CopyToastRect(window);
+    InvalidateRect(window, &bounds, FALSE);
+    SetTimer(window, copyToastTimer, static_cast<UINT>(copyToastHold), nullptr);
+}
+
+void DrawCopyToast(HDC dc, HWND window) {
+    const int alpha = CopyToastAlpha();
+    if (alpha <= 0) return;
+    const auto bounds = CopyToastRect(window);
+    const LONG width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
+    PaintBitmap toast;
+    if (!toast.Create(dc, width, height)) return;
+    // Starting from what is underneath keeps the rounded ends clean after the blend.
+    BitBlt(toast.dc, 0, 0, width, height, dc, bounds.left, bounds.top, SRCCOPY);
+    RECT pill{0, 0, width, height};
+    FillRounded(toast.dc, pill, height / 2, selectionFrame, selectionFrame);
+    if (HFONT font = AppFont(UiScale(window, 13), CLEARTYPE_QUALITY)) {
+        const auto original = SelectObject(toast.dc, font);
+        SetBkMode(toast.dc, TRANSPARENT);
+        SetTextColor(toast.dc, RGB(255, 255, 255));
+        DrawTextW(toast.dc, copyToastText.c_str(), -1, &pill, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        SelectObject(toast.dc, original);
+        DeleteObject(font);
+    }
+    const BLENDFUNCTION blend{AC_SRC_OVER, 0, static_cast<BYTE>(alpha), 0};
+    GdiAlphaBlend(dc, bounds.left, bounds.top, width, height, toast.dc, 0, 0, width, height, blend);
+}
+
 void CopyPreview(HWND window) {
     const bool copied = CopyImage(window);
     SetTitle(window, copied ? L"복사됨" : L"복사 실패");
+    ShowCopyToast(window, copied ? L"복사되었습니다" : L"복사에 실패했습니다");
     if (!copied) return;
     copiedImage = ComposePreview();
     copiedNote.reset();
@@ -1421,6 +1483,7 @@ void CopyOcrText(HWND window) {
     }
     if (!copied && data) GlobalFree(data);
     SetTitle(window, copied ? L"글자 복사됨" : L"글자 복사 실패");
+    ShowCopyToast(window, copied ? L"복사되었습니다" : L"복사에 실패했습니다");
 }
 
 // Reads the shown pixels, including any completed masks, off the UI thread.
@@ -2123,11 +2186,13 @@ void PaintBuffered(HDC dc, HWND window, RECT dirty) {
         PaintPreview(buffer.dc, window, dirty);
         DrawDraft(buffer.dc, window);
         DrawTabGhost(buffer.dc, window);
+        DrawCopyToast(buffer.dc, window);
         BitBlt(dc, dirty.left, dirty.top, width, height, buffer.dc, dirty.left, dirty.top, SRCCOPY);
     } else {
         PaintPreview(dc, window, dirty);
         DrawDraft(dc, window);
         DrawTabGhost(dc, window);
+        DrawCopyToast(dc, window);
     }
 }
 
@@ -3048,6 +3113,13 @@ LRESULT CALLBACK PreviewProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         break;
     }
     case WM_TIMER:
+        if (wParam == copyToastTimer) {
+            const auto bounds = CopyToastRect(window);
+            InvalidateRect(window, &bounds, FALSE);
+            if (CopyToastAlpha() > 0) SetTimer(window, copyToastTimer, 16, nullptr);  // fade frames
+            else KillTimer(window, copyToastTimer);
+            return 0;
+        }
         if (wParam != autoCopyTimer) break;
         KillTimer(window, autoCopyTimer);
         if (!masking && latest) CopyImage(window, false);

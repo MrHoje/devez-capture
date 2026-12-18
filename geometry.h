@@ -80,4 +80,11 @@ constexpr RECT FitDpiChange(RECT suggested, RECT work) {
         suggested.bottom - suggested.top > work.bottom - work.top) return FitWorkArea(suggested, work);
     return suggested;
 }
+
+// Opacity 0~255 of a notice `age` ms old: opaque for `hold` ms, then fading out over `fade` ms.
+constexpr int FadeAlpha(unsigned long long age, unsigned long long hold, unsigned long long fade) {
+    if (age < hold) return 255;
+    if (age >= hold + fade) return 0;
+    return static_cast<int>(255 * (hold + fade - age) / fade);
+}
 }

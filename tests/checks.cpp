@@ -66,6 +66,8 @@ void CheckGeometry() {
         Check(std::abs(origin.x - 1920) <= 2 && std::abs(origin.y - 1080) <= 2, "annotation round-trip at mixed DPI");
     }
     Check(UiPixels(40, 144) == 60 && UiPixels(16, 192) == 32, "caption and hover control scaling");
+    Check(FadeAlpha(0, 1400, 400) == 255 && FadeAlpha(1399, 1400, 400) == 255 && FadeAlpha(1600, 1400, 400) == 127 &&
+              FadeAlpha(1800, 1400, 400) == 0 && FadeAlpha(5000, 1400, 400) == 0, "copy notice fade");
     const auto zoomedPixel = ImagePixelAt({799, 799}, {0, 0, 800, 800}, {2, 2});
     Check(zoomedPixel.x == 1 && zoomedPixel.y == 1, "hit testing at enlarged bottom-right pixel");
     Check(Same(FitImage({1080, 1920}, {-380, 40, 980, 1040}), {19, 40, 581, 1040}), "portrait image centered in wide viewport");
